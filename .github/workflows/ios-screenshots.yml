@@ -4,21 +4,25 @@ on:
   push:
     paths: ["app/ios/**", ".github/workflows/ios-screenshots.yml"]
   workflow_dispatch:
+    inputs:
+      runner:
+        description: macOS runner label (macos-14, macos-15, macos-13)
+        default: macos-14
 jobs:
   screenshots:
-    runs-on: macos-15
+    runs-on: ${{ github.event.inputs.runner || 'macos-14' }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - name: Xcode version
         run: |
-          sudo xcode-select -s "$(ls -d /Applications/Xcode_16*.app | sort -V | tail -1)"
+          sudo xcode-select -s "$(ls -d /Applications/Xcode_16*.app | sort -V | tail -1)"  # needs Xcode 16+ (synchronized folders)
           xcodebuild -version
       - name: Build for Simulator
         run: |
           cd app/ios
           xcodebuild -project Stem.xcodeproj -target Stem -configuration Debug -sdk iphonesimulator \
-            -arch arm64 CODE_SIGNING_ALLOWED=NO SYMROOT=$PWD/build build | tee build.log | grep -E "error:|warning:|BUILD" || true
+            -arch $(uname -m) CODE_SIGNING_ALLOWED=NO SYMROOT=$PWD/build build | tee build.log | grep -E "error:|warning:|BUILD" || true
           test -d build/Debug-iphonesimulator/Stem.app
       - name: Boot Simulator
         run: |
