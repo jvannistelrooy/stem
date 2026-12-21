@@ -4,13 +4,14 @@ on:
   push:
     paths: ["app/ios/**", ".github/workflows/ios-screenshots.yml"]
   workflow_dispatch:
-    inputs:
-      runner:
-        description: macOS runner label (e.g. macos-latest, macos-15, macos-26)
-        default: macos-latest
 jobs:
   screenshots:
-    runs-on: ${{ github.event.inputs.runner || 'macos-latest' }}
+    # GitHub's macOS arm64 pool is often out of capacity: try an Intel and an arm64 runner side by side.
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15-intel, macos-latest]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
@@ -49,7 +50,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: screenshots
+          name: screenshots-${{ matrix.runner }}
           path: |
             shots/
             app/ios/build.log
