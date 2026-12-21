@@ -1,0 +1,51 @@
+# Builds the iOS app (no signing) and takes Simulator screenshots of every main screen in demo mode.
+name: iOS build + screenshots
+on:
+  push:
+    paths: ["app/ios/**", ".github/workflows/ios-screenshots.yml"]
+  workflow_dispatch:
+jobs:
+  screenshots:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Xcode version
+        run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode_16*.app | sort -V | tail -1)"
+          xcodebuild -version
+      - name: Build for Simulator
+        run: |
+          cd app/ios
+          xcodebuild -project Stem.xcodeproj -target Stem -configuration Debug -sdk iphonesimulator \
+            -arch arm64 CODE_SIGNING_ALLOWED=NO SYMROOT=$PWD/build build | tee build.log | grep -E "error:|warning:|BUILD" || true
+          test -d build/Debug-iphonesimulator/Stem.app
+      - name: Boot Simulator
+        run: |
+          UDID=$(xcrun simctl list devices available -j | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; ph=[x for k,v in sorted(d.items()) if 'iOS' in k for x in v if x['name'].startswith('iPhone')]; m=[x for x in ph if x['name']=='iPhone 16'] or ph; print(m[-1]['udid'])")
+          echo "UDID=$UDID" >> $GITHUB_ENV
+          xcrun simctl boot $UDID
+          xcrun simctl bootstatus $UDID -b
+          xcrun simctl status_bar $UDID override --time "9:41" --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3
+          xcrun simctl install $UDID app/ios/build/Debug-iphonesimulator/Stem.app
+      - name: Screenshots
+        run: |
+          mkdir -p shots
+          for s in list detail add calibrate settings; do
+            xcrun simctl terminate $UDID nl.hardwire.stem || true
+            xcrun simctl launch $UDID nl.hardwire.stem -StemDemo YES -StemScreen $s
+            sleep 6
+            xcrun simctl io $UDID screenshot shots/$s.png
+          done
+          xcrun simctl ui $UDID appearance dark
+          xcrun simctl terminate $UDID nl.hardwire.stem || true
+          xcrun simctl launch $UDID nl.hardwire.stem -StemDemo YES -StemScreen list
+          sleep 6
+          xcrun simctl io $UDID screenshot shots/list-dark.png
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screenshots
+          path: |
+            shots/
+            app/ios/build.log

@@ -1,0 +1,20 @@
+# Relay + Caddy (automatic HTTPS from Let's Encrypt, ZeroSSL as fallback; both chain to roots in the
+# sensor's ESP-IDF CA bundle, so sensors on firmware 1.5.1+ accept it). Needs a domain name pointing at this machine
+# and ports 80/443 open. Put your values in .env (see .env.example), then: docker compose up -d
+services:
+  relay:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./data:/data
+      - ./apns:/apns:ro      # AuthKey_XXXXXXXXXX.p8 goes here (optional, for push notifications)
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    command: caddy reverse-proxy --from ${STEM_DOMAIN} --to relay:8080
+    volumes:
+      - caddy_data:/data
+volumes:
+  caddy_data:
