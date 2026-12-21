@@ -6,17 +6,17 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: macOS runner label (macos-14, macos-15, macos-13)
-        default: macos-14
+        description: macOS runner label (e.g. macos-latest, macos-15, macos-26)
+        default: macos-latest
 jobs:
   screenshots:
-    runs-on: ${{ github.event.inputs.runner || 'macos-14' }}
+    runs-on: ${{ github.event.inputs.runner || 'macos-latest' }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - name: Xcode version
         run: |
-          sudo xcode-select -s "$(ls -d /Applications/Xcode_16*.app | sort -V | tail -1)"  # needs Xcode 16+ (synchronized folders)
+          sudo xcode-select -s "$(ls -d /Applications/Xcode_*.app | grep -vi beta | sort -V | tail -1)"  # newest stable; needs Xcode 16+
           xcodebuild -version
       - name: Build for Simulator
         run: |
@@ -26,7 +26,7 @@ jobs:
           test -d build/Debug-iphonesimulator/Stem.app
       - name: Boot Simulator
         run: |
-          UDID=$(xcrun simctl list devices available -j | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; ph=[x for k,v in sorted(d.items()) if 'iOS' in k for x in v if x['name'].startswith('iPhone')]; m=[x for x in ph if x['name']=='iPhone 16'] or ph; print(m[-1]['udid'])")
+          UDID=$(xcrun simctl list devices available -j | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; ph=[x for k,v in sorted(d.items()) if 'iOS' in k for x in v if x['name'].startswith('iPhone')]; m=[x for x in ph if x['name'] in ('iPhone 17','iPhone 16')] or ph; print(m[-1]['udid'])")
           echo "UDID=$UDID" >> $GITHUB_ENV
           xcrun simctl boot $UDID
           xcrun simctl bootstatus $UDID -b
