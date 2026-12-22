@@ -14,6 +14,10 @@ final class AppModel {
     var isLoading = false
     var error: String?
     var path: [String] = []  // navigation: device ids
+    /// Shows the Debug screens (Settings > Developer). On by default while prototyping.
+    var developerMode: Bool = UserDefaults.standard.object(forKey: "developerMode") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(developerMode, forKey: "developerMode") }
+    }
 
     private var pushToken: String?
     private let defaults = UserDefaults.standard

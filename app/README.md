@@ -43,11 +43,18 @@ with the same API, so it can later become the hosted one.
 * **Add sensor** (guided, ~2 min): plug in USB-C -> type plant name + type (succulent 12 %, most plants
   30 %, fern 40 %) and the setup password from the label -> the app gets a device token from the relay, joins
   the sensor's `Stem-XXXXXX` WPA2 hotspot itself, writes server URL + token + threshold into the sensor,
-  runs the dry/wet calibration with a live reading (dry and soaked potting mix, as in the firmware README), lets you pick your home Wi-Fi from the sensor's own scan,
+  resets its automatic calibration for the new pot, lets you pick your home Wi-Fi from the sensor's own scan,
   then waits until the first report arrives at the relay. "Sensor is already on my Wi-Fi" skips the Wi-Fi
-  step (use it to change settings or recalibrate).
+  step (use it to change settings; it keeps what the sensor learned).
+* **No calibration step** (firmware 1.6.0+): the sensor calibrates itself from the first watering (firmware README
+  section 3). Until then the plant page says "Calibrating itself, water the plant once" and the card says
+  "Calibrating". Older firmware shows "Not calibrated".
+* **Debug screen** (Settings > Developer Mode, on by default while prototyping): per plant, raw detector mV with
+  the dry/wet points in use, calibration state, every field of the last report exactly as sent, a log of the last
+  100 reports, copy as JSON and export as CSV.
+* **Light and dark mode**, Dynamic Type, locale-aware percentages, haptic on success.
 * **Notifications**: needs water, battery low, offline. Tapping one opens that plant.
-* **Demo mode**: three fake plants, so the app can be tried (and reviewed by Apple) without hardware.
+* **Demo mode**: three fake plants (one still calibrating), so the app can be tried (and reviewed by Apple) without hardware.
 * **Pairing**: the relay prints a QR code at start-up; scan it with the iPhone camera and the app connects.
   Or type the server address and app key.
 
@@ -107,6 +114,9 @@ it from `project.yml`.
 
 * The phone never talks to a sleeping sensor; everything goes through the relay. Readings are therefore up to 2 h old
   (sooner when something changes). Plugging in USB-C forces a report.
+* Automatic calibration starts from estimated factory values (dry mix 1500 mV, soaked mix 1000 mV, air above 1750 mV,
+  watering = a 150 mV drop). These come from the design estimates, not from measurements: confirm them on the first
+  prototype with the Debug screen (raw mV in dry mix, soaked mix and air) and adjust firmware config.h.
 * Settings (thresholds, intervals, calibration) can only be changed through the setup portal (USB-C plugged in),
   because the sensor ignores the server's reply. The app's setup flow does this; remote changes would need a firmware
   change (e.g. the relay answering with new settings), which was out of scope.
@@ -129,6 +139,9 @@ it from `project.yml`.
   `/cal` page, pairing links, demo data) compiles with Swift 6.0 and all checks in `ios/Tests/ParserCheck` pass.
 * **Not yet built in Xcode or run on an iPhone** (no Mac here): SwiftUI views were syntax-checked only. Expect
   possibly a few small compile fixes on first build. Not tested against real sensor hardware (none built yet).
+
+Recording: `ios/scripts/record-tour.sh out.mp4 [light|dark]` builds the app, records a ~1 min automatic tour in
+the iPhone Simulator (launch argument `-StemDemo YES -StemScreen tour`) and saves stills of each screen.
 
 ## 7. Next steps (not done)
 

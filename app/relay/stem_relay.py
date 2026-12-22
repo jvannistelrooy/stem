@@ -85,6 +85,9 @@ class DB:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(SCHEMA)
+        cols = [r[1] for r in self.conn.execute("PRAGMA table_info(reports)")]
+        if "payload" not in cols:  # 1.1: keep every report's full JSON for the app's debug screen
+            self.conn.execute("ALTER TABLE reports ADD COLUMN payload TEXT")
         self.lock = threading.RLock()
 
     def q(self, sql: str, args: tuple = ()) -> list[sqlite3.Row]:
@@ -177,7 +180,7 @@ def create_app(db_path: Optional[Path] = None, app_key: Optional[str] = None, pu
     db = DB(db_path or DATA_DIR / "stem.db")
     key = app_key or load_app_key()
     push = push or Push.from_env()
-    app = FastAPI(title="Stem relay", version="1.0.0")
+    app = FastAPI(title="Stem relay", version="1.1.0")
     app.state.db = db
     app.state.push = push
 
@@ -259,6 +262,22 @@ def create_app(db_path: Optional[Path] = None, app_key: Optional[str] = None, pu
             "reports": [{"t": r["ts"], "trigger": r["trigger"], "battery_v": r["battery_v"],
                          "battery_pct": r["battery_pct"], "rssi": r["rssi"], "charging": bool(r["charging"])}
                         for r in reports],
+        }
+
+    @app.get("/api/v1/sensors/{device_id}/debug", dependencies=[Depends(require_app)])
+    def debug(device_id: str, limit: int = 50):
+        """For the app's debug screen: the last full report and the latest report log, each with its JSON."""
+        rows = db.q("SELECT * FROM sensors WHERE device_id=?", (device_id,))
+        if not rows:
+            raise HTTPException(404, "unknown sensor")
+        reps = db.q("SELECT ts, payload FROM reports WHERE device_id=? ORDER BY ts DESC LIMIT ?",
+                    (device_id, max(1, min(limit, 500))))
+        return {
+            "device_id": device_id,
+            "first_seen": rows[0]["first_seen"],
+            "last_seen": rows[0]["last_seen"],
+            "last_payload": json.loads(rows[0]["state"] or "{}"),
+            "reports": [{"t": r["ts"], "payload": json.loads(r["payload"]) if r["payload"] else {}} for r in reps],
         }
 
     @app.patch("/api/v1/sensors/{device_id}", dependencies=[Depends(require_app)])
@@ -388,10 +407,11 @@ def store_report(db: DB, dev: str, p: dict, now: float) -> list[str]:
         name = p.get("name") if isinstance(p.get("name"), str) else None
         c.execute("UPDATE sensors SET name=?, last_seen=?, state=?, needs_water=?, low_battery=?, offline_notified=0 "
                   "WHERE device_id=?", (name, now, json.dumps(p), int(needs_water), int(low_battery), dev))
-        c.execute("INSERT INTO reports VALUES (?,?,?,?,?,?,?,?,?)",
+        c.execute("INSERT INTO reports(device_id, ts, seq, trigger, battery_v, battery_pct, rssi, moisture_pct, "
+                  "charging, payload) VALUES (?,?,?,?,?,?,?,?,?,?)",
                   (dev, now, _int(p.get("seq")), str(p.get("trigger", ""))[:16], _float(p.get("battery_v")),
                    _int(p.get("battery_pct")), _int(p.get("rssi")), _int(p.get("moisture_pct")),
-                   int(bool(p.get("charging")))))
+                   int(bool(p.get("charging"))), json.dumps(p)[:8000]))
 
         hist = p.get("history")
         rows: list[tuple[float, int, Optional[int]]] = []
@@ -433,6 +453,13 @@ def sensor_json(r: sqlite3.Row) -> dict:
         "fw": s.get("fw"),
         "trigger": s.get("trigger"),
         "last_error": s.get("last_error"),
+        # automatic calibration (firmware 1.6.0+; absent on older firmware)
+        "cal_mode": s.get("cal_mode"),
+        "cal_learned": s.get("cal_learned"),
+        "cal_dry_mv": s.get("cal_dry_mv"),
+        "cal_wet_mv": s.get("cal_wet_mv"),
+        "in_soil": s.get("in_soil"),
+        "raw_mv": s.get("raw_mv"),
     }
 
 

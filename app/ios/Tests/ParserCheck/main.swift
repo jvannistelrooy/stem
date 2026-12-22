@@ -104,5 +104,22 @@ check(emoji.utf8Prefix(maxBytes: 64) == String(repeating: "a", count: 62), "emoj
 let family = String(repeating: "b", count: 60) + "👨‍👩‍👧"  // ZWJ sequence is one Character of 18 bytes
 check(family.utf8Prefix(maxBytes: 64) == String(repeating: "b", count: 60), "grapheme not split")
 
+// Relay 1.1 + firmware 1.6.0 fields, and the debug endpoint (payload keys must stay snake_case)
+do {
+    let j = #"{"device_id":"a","name":"A","online":true,"needs_water":false,"low_battery":false,"charging":false,"usb_power":false,"cal_mode":"auto","cal_learned":false,"cal_dry_mv":1500,"cal_wet_mv":1000,"in_soil":true,"raw_mv":1234}"#
+    let s = try RelayClient.decoder.decode(Sensor.self, from: Data(j.utf8))
+    check(s.calibration == .learning && s.isLearning && s.rawMv == 1234 && s.calWetMv == 1000, "cal fields")
+    let old = try RelayClient.decoder.decode(Sensor.self, from: Data(#"{"device_id":"a","name":"A","online":true,"needs_water":false,"low_battery":false,"charging":false,"usb_power":false,"calibrated":false}"#.utf8))
+    check(old.calibration == .notCalibrated && old.calMode == nil, "old firmware")
+    let out = try RelayClient.decoder.decode(Sensor.self, from: Data(#"{"device_id":"a","name":"A","online":true,"needs_water":true,"low_battery":false,"charging":false,"usb_power":false,"in_soil":false,"moisture_pct":0}"#.utf8))
+    check(out.status == .notInSoil, "not in soil beats needs water")
+    let dj = #"{"device_id":"a","first_seen":1,"last_seen":2,"last_payload":{"battery_v":3.91,"cal_mode":"auto","history":[[0,27,1834]],"x":null},"reports":[{"t":2,"payload":{"seq":42,"wake":"timer"}}]}"#
+    let d = try SensorDebug.decoder.decode(SensorDebug.self, from: Data(dj.utf8))
+    check(d.lastPayload["battery_v"]?.number == 3.91 && d.lastPayload["cal_mode"]?.description == "auto", "debug keys raw")
+    check(d.reports[0].payload["seq"]?.description == "42" && d.lastPayload["x"] == JSONValue.null, "debug values")
+    check(prettyJSON(["a": .number(1)]).contains("\"a\" : 1"), "pretty json \(prettyJSON(["a": .number(1)]))")
+} catch { check(false, "decode 1.6: \(error)") }
+check(percentText(27).contains("27") && percentText(nil) == "–", "percent text")
+
 print(failures == 0 ? "ALL CHECKS PASSED" : "\(failures) FAILED")
 exit(failures == 0 ? 0 : 1)

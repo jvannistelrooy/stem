@@ -8,6 +8,7 @@ struct SettingsView: View {
     @State private var confirmSignOut = false
 
     var body: some View {
+        @Bindable var model = model
         NavigationStack {
             Form {
                 Section("Server") {
@@ -17,18 +18,27 @@ struct SettingsView: View {
                         LabeledContent("Server", value: model.serverHost ?? "–")
                         LabeledContent("Push from server", value: model.pushConfigured ? "Configured" : "Not configured")
                     }
-                    Button(model.isDemo ? "Leave demo" : "Disconnect", role: .destructive) { confirmSignOut = true }
+                    Button(model.isDemo ? "Leave Demo" : "Disconnect", role: .destructive) { confirmSignOut = true }
+                }
+                Section {
+                    Toggle(isOn: $model.developerMode) {
+                        Label("Developer Mode", systemImage: "ladybug")
+                    }
+                } header: {
+                    Text("Prototype Testing")
+                } footer: {
+                    Text("Adds a Debug screen to every plant: raw readings, calibration, and each report exactly as the sensor sent it, with CSV export.")
                 }
                 Section {
                     switch notifStatus {
                     case .authorized, .provisional, .ephemeral:
                         Label("Notifications on", systemImage: "bell.badge")
                     case .denied:
-                        Button("Turn on in Settings") {
+                        Button("Turn On in Settings") {
                             if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
                         }
                     default:
-                        Button("Allow notifications") {
+                        Button("Allow Notifications") {
                             AppDelegate.requestPushPermission()
                             Task { try? await Task.sleep(for: .seconds(1)); await check() }
                         }
@@ -45,6 +55,7 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("Settings")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
             .task { await check() }
             .confirmationDialog("Disconnect from this server?", isPresented: $confirmSignOut, titleVisibility: .visible) {

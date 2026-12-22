@@ -44,7 +44,9 @@ struct SensorListView: View {
             }
             .background(Color(.systemGroupedBackground))
             .navigationTitle("Plants")
-            .navigationDestination(for: String.self) { SensorDetailView(deviceId: $0) }
+            .navigationDestination(for: String.self) { id in
+                if id.hasPrefix("debug:") { DebugView(deviceId: String(id.dropFirst(6))) } else { SensorDetailView(deviceId: id) }
+            }
             .refreshable { await model.refresh() }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -62,7 +64,8 @@ struct SensorListView: View {
                 await model.refresh()
                 switch AppModel.screenshotScreen {
                 case "detail": if let first = model.sensors.first { model.path = [first.deviceId] }
-                case "add", "calibrate": showAdd = true
+                case "add": showAdd = true
+                case "debug": if let first = model.sensors.first { model.path = [first.deviceId, "debug:" + first.deviceId] }
                 case "settings": showSettings = true
                 case "tour":
                     // Own task, started once: this .task is cancelled when a plant is opened and restarts on return.
@@ -88,9 +91,13 @@ extension SensorListView {
         await AppModel.pause(9)
         model.path = []
         await AppModel.pause(2)
-        if model.sensors.count > 2 {
-            model.path = [model.sensors[2].deviceId]
-            await AppModel.pause(5)
+        if model.sensors.count > 1 {
+            // A plant that is still calibrating itself, then its Debug screen.
+            let id = model.sensors[1].deviceId
+            model.path = [id]
+            await AppModel.pause(4.5)
+            model.path = [id, "debug:" + id]
+            await AppModel.pause(7)
             model.path = []
             await AppModel.pause(2)
         }
@@ -114,17 +121,24 @@ struct PlantCard: View {
                 Image(systemName: sensor.status.symbol).foregroundStyle(sensor.status.color).font(.title3)
             }
             Text(sensor.name).font(.headline).lineLimit(2).multilineTextAlignment(.leading)
-            Text(sensor.statusText).font(.subheadline.weight(.medium)).foregroundStyle(sensor.status.color)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(sensor.statusText).font(.subheadline.weight(.medium)).foregroundStyle(sensor.status.color)
+                if sensor.lowBattery {
+                    Text("Battery low").font(.caption.weight(.medium)).foregroundStyle(.red)
+                } else if sensor.isLearning {
+                    Text("Calibrating").font(.caption).foregroundStyle(.secondary)
+                }
+            }
             HStack {
                 BatteryLabel(sensor: sensor)
                 Spacer()
-                LastSeenText(date: sensor.lastSeenDate)
+                LastSeenText(date: sensor.lastSeenDate).lineLimit(1)
             }
             .font(.caption).foregroundStyle(.secondary).labelStyle(.titleAndIcon)
         }
         .padding()
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.background, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay {
             if sensor.status == .needsWater {
                 RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Color.orange.opacity(0.6), lineWidth: 1.5)

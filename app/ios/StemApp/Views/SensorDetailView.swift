@@ -38,6 +38,20 @@ struct SensorDetailView: View {
                 .frame(maxWidth: .infinity).padding(.vertical, 8)
             }
 
+            if s.isLearning {
+                Section {
+                    Label {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Calibrating itself").font(.headline)
+                            Text("Water the plant once, thoroughly. Stem learns this pot from that watering; until then the percentage is an estimate.")
+                                .font(.subheadline).foregroundStyle(.secondary)
+                        }
+                    } icon: {
+                        Image(systemName: "wand.and.sparkles").foregroundStyle(.tint)
+                    }
+                }
+            }
+
             Section {
                 Picker("Range", selection: $range) {
                     ForEach(ChartRange.allCases) { Text($0.title).tag($0) }
@@ -55,9 +69,9 @@ struct SensorDetailView: View {
                     ProgressView().frame(maxWidth: .infinity, minHeight: 220)
                 }
             } header: {
-                Text("Soil moisture")
+                Text("Soil Moisture")
             } footer: {
-                Text("Measured every 30 minutes. The dashed line is \"needs water\" (\(s.threshold) %); change it in the sensor's setup page.")
+                Text("Measured every 30 minutes. The dashed line is \"needs water\" (\(percentText(s.threshold))).")
             }
 
             if let history, history.reports.contains(where: { $0.batteryPct != nil }) {
@@ -70,19 +84,36 @@ struct SensorDetailView: View {
                 LabeledContent("Last report") { LastSeenText(date: s.lastSeenDate) }
                 LabeledContent("Battery", value: batteryText(s))
                 LabeledContent("Wi-Fi signal") { SignalLabel(sensor: s).labelStyle(.titleAndIcon) }
-                if s.calibrated == false {
-                    LabeledContent("Calibration") { Text("Not calibrated").foregroundStyle(.orange) }
+                LabeledContent("Calibration") {
+                    switch s.calibration {
+                    case .automatic: Text("Automatic")
+                    case .learning: Text("Learning")
+                    case .manual: Text("Manual")
+                    case .notCalibrated: Text("Not calibrated").foregroundStyle(.orange)
+                    }
                 }
                 if let e = s.lastError, e != "ok" { LabeledContent("Last error", value: e) }
                 LabeledContent("Firmware", value: s.fw ?? "–")
                 LabeledContent("Sensor ID", value: s.deviceId).textSelection(.enabled)
             }
 
+            if model.developerMode {
+                Section {
+                    NavigationLink {
+                        DebugView(deviceId: deviceId)
+                    } label: {
+                        Label("Debug", systemImage: "ladybug")
+                    }
+                } footer: {
+                    Text("Raw readings, calibration and every report as the sensor sent it.")
+                }
+            }
+
             Section {
                 Button("Rename") { newName = s.name; renaming = true }
-                Button("Remove sensor", role: .destructive) { confirmRemove = true }
+                Button("Remove Sensor", role: .destructive) { confirmRemove = true }
             } footer: {
-                Text("To change Wi-Fi, thresholds or calibration: plug the sensor into USB-C and use Add sensor > Set up again.")
+                Text("To change the threshold or Wi-Fi: plug the sensor into USB-C, tap + on the plant list and turn on \"Sensor is already on my Wi-Fi\".")
             }
         }
         .navigationTitle(s.name)
@@ -126,7 +157,7 @@ struct SensorDetailView: View {
     }
 
     private func batteryText(_ s: Sensor) -> String {
-        var parts: [String] = [s.batteryPct.map { "\($0) %" } ?? "–"]
+        var parts: [String] = [percentText(s.batteryPct)]
         if let v = s.batteryV { parts.append(String(format: "%.2f V", v)) }
         if s.charging { parts.append("charging") }
         return parts.joined(separator: " · ")
@@ -134,7 +165,8 @@ struct SensorDetailView: View {
 
     private func advice(_ s: Sensor) -> String {
         switch s.status {
-        case .needsWater: return "Below \(s.threshold) %. Time to water."
+        case .needsWater: return "Below \(percentText(s.threshold)). Time to water."
+        case .notInSoil: return "The prongs seem to be out of the soil. Push them fully into the pot."
         case .wet: return "Soil is very wet. Make sure the pot drains."
         case .ok: return "Moisture is fine."
         case .offline: return "No report for a while. Is the battery empty, or is Wi-Fi out of reach? Plug in USB-C to force a report."
@@ -171,7 +203,7 @@ struct MoistureChart: View {
         .chartYScale(domain: 0...100)
         .chartYAxis { AxisMarks(values: [0, 25, 50, 75, 100]) { v in
             AxisGridLine()
-            AxisValueLabel { if let i = v.as(Int.self) { Text("\(i) %") } }
+            AxisValueLabel { if let i = v.as(Int.self) { Text(percentText(i)) } }
         } }
     }
 }

@@ -6,7 +6,7 @@ extension Sensor.Status {
         case .ok: return .green
         case .needsWater: return .orange
         case .wet: return .blue
-        case .offline, .invalid, .unknown: return .secondary
+        case .offline, .invalid, .notInSoil, .unknown: return .secondary
         }
     }
 
@@ -17,6 +17,7 @@ extension Sensor.Status {
         case .wet: return "drop.fill"
         case .offline: return "wifi.slash"
         case .invalid: return "exclamationmark.triangle.fill"
+        case .notInSoil: return "arrow.down.to.line"
         case .unknown: return "hourglass"
         }
     }
@@ -37,12 +38,16 @@ struct MoistureRing: View {
                 .stroke(status.color.gradient, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
                 .rotationEffect(.degrees(-90))
                 .animation(.easeOut(duration: 0.6), value: pct)
-            VStack(spacing: 0) {
+            HStack(alignment: .firstTextBaseline, spacing: 1) {
                 Text(pct.map { "\($0)" } ?? "–")
-                    .font(.system(size: lineWidth * 3, weight: .semibold, design: .rounded))
+                    .font(.system(size: lineWidth * 2.9, weight: .semibold, design: .rounded))
                     .contentTransition(.numericText())
-                Text("%").font(.system(size: lineWidth * 1.3, weight: .medium)).foregroundStyle(.secondary)
+                Text("%").font(.system(size: lineWidth * 1.5, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.secondary)
             }
+            .minimumScaleFactor(0.6)
+            .lineLimit(1)
+            .padding(.horizontal, lineWidth)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Soil moisture \(pct.map { "\($0) percent" } ?? "unknown")")
@@ -77,7 +82,7 @@ struct BatteryLabel: View {
     var sensor: Sensor
     var body: some View {
         Label {
-            Text(sensor.batteryPct.map { "\($0) %" } ?? "–")
+            Text(percentText(sensor.batteryPct))
         } icon: {
             Image(systemName: symbol).foregroundStyle(sensor.lowBattery ? Color.red : Color.secondary)
         }
@@ -113,7 +118,7 @@ struct LastSeenText: View {
     var body: some View {
         if let date {
             TimelineView(.periodic(from: .now, by: 60)) { _ in
-                Text(date, format: .relative(presentation: .named))
+                Text(date, format: .relative(presentation: .named, unitsStyle: .abbreviated))
             }
         } else {
             Text("never")

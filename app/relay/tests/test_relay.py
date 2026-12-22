@@ -85,6 +85,10 @@ def test_full_flow(env):
     other = dict(PAYLOAD, device_id="ffffffffffff")
     assert c.post("/api/stem", json=other, headers={"X-Device-Token": tok}).status_code == 403
 
+    # debug endpoint: full JSON of each report, newest first
+    d = c.get("/api/v1/sensors/a1b2c3d4e5f6/debug", headers=H).json()
+    assert d["last_payload"]["boot_count"] == 517 and len(d["reports"]) == 2 and d["reports"][0]["payload"]["seq"] == 42
+
     # rename in app wins over portal name
     r = c.patch("/api/v1/sensors/a1b2c3d4e5f6", json={"display_name": "Monstera"}, headers=H)
     assert r.json()["name"] == "Monstera"
@@ -131,3 +135,24 @@ def test_minimal_payload_and_delete(env):
 
 def test_pairing_link():
     assert stem_relay.pairing_link("k y").startswith("stem://pair?server=")
+
+
+def test_auto_calibration_fields(env):
+    c, _, _ = env
+    tok = token(c)
+    p = dict(PAYLOAD, cal_mode="auto", cal_learned=False, cal_dry_mv=1500, cal_wet_mv=1000, in_soil=True)
+    c.post("/api/stem", json=p, headers={"X-Device-Token": tok})
+    s = c.get("/api/v1/sensors/a1b2c3d4e5f6", headers=H).json()
+    assert s["cal_mode"] == "auto" and s["cal_learned"] is False and s["cal_wet_mv"] == 1000 and s["raw_mv"] == 1834
+
+
+def test_old_database_gets_payload_column(tmp_path):
+    import sqlite3
+    db = tmp_path / "old.db"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE reports (device_id TEXT, ts REAL, seq INTEGER, trigger TEXT, battery_v REAL, "
+                "battery_pct INTEGER, rssi INTEGER, moisture_pct INTEGER, charging INTEGER)")
+    con.commit(); con.close()
+    stem_relay.create_app(db, KEY, FakePush(), background=False)
+    cols = [r[1] for r in sqlite3.connect(db).execute("PRAGMA table_info(reports)")]
+    assert "payload" in cols

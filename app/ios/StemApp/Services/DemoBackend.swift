@@ -21,8 +21,9 @@ struct DemoBackend: SensorBackend {
                           lastSeen: now - Double(600 + i * 2400), online: true, moisturePct: m, readingValid: true,
                           needsWater: m < p.thr, dryThresholdPct: p.thr, calibrated: true,
                           batteryV: 3.5 + Double(p.batt) / 150, batteryPct: p.batt, lowBattery: p.batt < 25,
-                          charging: false, usbPower: false, rssi: -58 - i * 9, fw: "1.5.0", trigger: "interval",
-                          lastError: "ok")
+                          charging: false, usbPower: false, rssi: -58 - i * 9, fw: "1.6.0", trigger: "interval",
+                          lastError: "ok", calMode: "auto", calLearned: i != 2, calDryMv: 1576, calWetMv: i != 2 ? 880 : 1000,
+                          inSoil: true, rawMv: Self.rawMv(pct: m))
         }
         return SensorList(sensors: list, serverTime: now, staleAfterMin: 390)
     }
@@ -43,7 +44,8 @@ struct DemoBackend: SensorBackend {
         let n = Int(hours * 3600 / step)
         let readings = (0...n).map { k -> Reading in
             let t = now - Double(n - k) * step
-            return Reading(t: t, moisturePct: Int(Self.moisture(base: p.base, t: t, seed: idx)), rawMv: nil)
+            let m = Int(Self.moisture(base: p.base, t: t, seed: idx))
+            return Reading(t: t, moisturePct: m, rawMv: Self.rawMv(pct: m))
         }
         let reports = stride(from: 0, through: n, by: 4).map { k -> ReportPoint in
             let t = now - Double(n - k) * step
@@ -57,6 +59,32 @@ struct DemoBackend: SensorBackend {
         var s = try await sensors().sensors.first { $0.deviceId == deviceId }!
         if let name { s.name = name }
         return s
+    }
+
+    static func rawMv(pct: Int) -> Int { 1576 - (1576 - 880) * pct / 100 }
+
+    func debug(deviceId: String) async throws -> SensorDebug {
+        let s = try await sensors().sensors.first { $0.deviceId == deviceId }!
+        let now = Date().timeIntervalSince1970
+        func payload(_ k: Int) -> [String: JSONValue] {
+            let t = now - Double(k) * 7200
+            let m = Int(Self.moisture(base: 40, t: t, seed: k % 3))
+            return [
+                "device_id": .string(deviceId), "name": .string(s.name), "fw": .string("1.6.0"),
+                "seq": .number(Double(412 - k)), "moisture_pct": .number(Double(m)), "raw_mv": .number(Double(Self.rawMv(pct: m))),
+                "reading_valid": .bool(true), "needs_water": .bool(m < s.threshold), "dry_threshold_pct": .number(Double(s.threshold)),
+                "calibrated": .bool(s.calLearned ?? false), "cal_mode": .string("auto"), "cal_learned": .bool(s.calLearned ?? false),
+                "cal_dry_mv": .number(Double(s.calDryMv ?? 1500)), "cal_wet_mv": .number(Double(s.calWetMv ?? 1000)),
+                "in_soil": .bool(true), "battery_v": .number(3.91 - Double(k) * 0.002), "battery_pct": .number(Double(s.batteryPct ?? 80)),
+                "low_battery": .bool(false), "charging": .bool(false), "usb_power": .bool(false),
+                "rssi": .number(Double((s.rssi ?? -60) - k % 4)), "wake": .string("timer"),
+                "trigger": .string(k % 5 == 3 ? "delta" : "interval"), "boot_count": .number(Double(2210 - k * 4)),
+                "uptime_s": .number(Double(931220 - k * 7200)), "last_error": .string("ok"),
+            ]
+        }
+        let reports = (0..<24).map { SensorDebug.Report(t: now - Double($0) * 7200 - 600, payload: payload($0)) }
+        return SensorDebug(deviceId: deviceId, firstSeen: now - 40 * 86400, lastSeen: now - 600,
+                           lastPayload: payload(0), reports: reports)
     }
 
     func delete(deviceId: String) async throws {}

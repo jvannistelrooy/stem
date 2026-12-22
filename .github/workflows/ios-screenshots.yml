@@ -36,7 +36,7 @@ jobs:
       - name: Screenshots
         run: |
           mkdir -p shots
-          for s in list detail add calibrate settings; do
+          for s in list detail debug add settings; do
             xcrun simctl terminate $UDID nl.hardwire.stem || true
             xcrun simctl launch $UDID nl.hardwire.stem -StemDemo YES -StemScreen $s
             sleep 6

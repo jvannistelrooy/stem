@@ -88,7 +88,7 @@ struct PortalClient: Sendable {
         PortalParser.ssids(try await get("wifi", query: [URLQueryItem(name: "refresh", value: "1")]))
     }
 
-    enum CalAction: String, Sendable { case dry, wet, measure = "m" }
+    enum CalAction: String, Sendable { case dry, wet, measure = "m", auto }
 
     func calibrate(_ action: CalAction) async throws -> PortalParser.CalPage {
         let html = try await get("cal", query: [URLQueryItem(name: "do", value: action.rawValue)])

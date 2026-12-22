@@ -14,6 +14,7 @@ protocol SensorBackend: Sendable {
     func newDeviceToken(label: String?) async throws -> DeviceToken
     func tokenStatus(_ token: String) async throws -> TokenStatus
     func registerPush(apnsToken: String, sandbox: Bool) async throws
+    func debug(deviceId: String) async throws -> SensorDebug
 }
 
 enum RelayError: LocalizedError {
@@ -40,7 +41,8 @@ struct RelayClient: SensorBackend {
     }()
 
     private func request<T: Decodable>(_ method: String, _ path: String, query: [URLQueryItem] = [],
-                                       body: [String: Any?]? = nil, as: T.Type) async throws -> T {
+                                       body: [String: Any?]? = nil, as: T.Type,
+                                       decoder: JSONDecoder = RelayClient.decoder) async throws -> T {
         var comps = URLComponents(url: config.server.appendingPathComponent(path), resolvingAgainstBaseURL: false)!
         if !query.isEmpty { comps.queryItems = query }
         var req = URLRequest(url: comps.url!, timeoutInterval: 15)
@@ -65,7 +67,7 @@ struct RelayClient: SensorBackend {
         case 404: throw RelayError.notFound
         default: throw RelayError.http(code, String(data: data, encoding: .utf8) ?? "")
         }
-        return try Self.decoder.decode(T.self, from: data)
+        return try decoder.decode(T.self, from: data)
     }
 
     private struct OK: Decodable {}
@@ -97,5 +99,10 @@ struct RelayClient: SensorBackend {
 
     func registerPush(apnsToken: String, sandbox: Bool) async throws {
         _ = try await request("POST", "api/v1/push", body: ["apns_token": apnsToken, "sandbox": sandbox], as: OK.self)
+    }
+
+    func debug(deviceId: String) async throws -> SensorDebug {
+        try await request("GET", "api/v1/sensors/\(deviceId)/debug", query: [URLQueryItem(name: "limit", value: "100")],
+                          as: SensorDebug.self, decoder: SensorDebug.decoder)
     }
 }
