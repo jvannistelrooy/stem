@@ -169,7 +169,13 @@ enum JSONValue: Codable, Hashable, Sendable, CustomStringConvertible {
     var description: String {
         switch self {
         case let .string(s): return s
-        case let .number(n): return n == n.rounded() && abs(n) < 1e15 ? String(Int64(n)) : String(n)
+        case let .number(n):
+            if n == n.rounded() && abs(n) < 1e15 { return String(Int64(n)) }
+            // Up to 3 decimals, trailing zeros dropped: 3.9080000000000004 -> 3.908
+            var s = String(format: "%.3f", n)
+            while s.hasSuffix("0") { s.removeLast() }
+            if s.hasSuffix(".") { s.removeLast() }
+            return s
         case let .bool(b): return b ? "true" : "false"
         case let .array(a): return "[" + a.map(\.description).joined(separator: ", ") + "]"
         case let .object(o): return "{" + o.keys.sorted().map { "\($0): \(o[$0]!)" }.joined(separator: ", ") + "}"

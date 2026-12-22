@@ -127,6 +127,7 @@ struct PlantCard: View {
                     Label("Calibrating", systemImage: "wand.and.sparkles").font(.caption).foregroundStyle(.secondary)
                 }
             }
+            Spacer(minLength: 0)  // keeps battery + time on the bottom edge in every card of a row
             HStack {
                 BatteryLabel(sensor: sensor)
                 Spacer()

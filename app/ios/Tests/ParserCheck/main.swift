@@ -119,6 +119,7 @@ do {
     check(d.reports[0].payload["seq"]?.description == "42" && d.lastPayload["x"] == JSONValue.null, "debug values")
     check(prettyJSON(["a": .number(1)]).contains("\"a\" : 1"), "pretty json \(prettyJSON(["a": .number(1)]))")
 } catch { check(false, "decode 1.6: \(error)") }
+check(JSONValue.number(3.9080000000000004).description == "3.908" && JSONValue.number(3.9).description == "3.9" && JSONValue.number(42).description == "42", "number text")
 check(percentText(27).contains("27") && percentText(nil) == "–", "percent text")
 
 print(failures == 0 ? "ALL CHECKS PASSED" : "\(failures) FAILED")

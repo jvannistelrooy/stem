@@ -81,12 +81,16 @@ struct DemoBackend: SensorBackend {
     func debug(deviceId: String) async throws -> SensorDebug {
         let s = try await sensors().sensors.first { $0.deviceId == deviceId }!
         let now = Date().timeIntervalSince1970
+        let idx = Self.plants.firstIndex { $0.id == deviceId } ?? 0
         func payload(_ k: Int) -> [String: JSONValue] {
-            let t = now - Double(k) * 7200
-            let m = Int(Self.moisture(base: 40, t: t, seed: k % 3))
+            let t = now - Double(k) * 7200 - 600
+            // Same curve as the plant's card and chart, so the log matches what the app shows.
+            let m = k == 0 ? (s.moisturePct ?? 0)
+                : idx == 2 ? Int(Self.learningMoisture(t: t, now: now)) : Int(Self.moisture(base: Self.plants[idx].base, t: t, seed: idx))
+            let raw = idx == 2 ? 1500 - 5 * m : Self.rawMv(pct: m)
             return [
                 "device_id": .string(deviceId), "name": .string(s.name), "fw": .string("1.6.0"),
-                "seq": .number(Double(412 - k)), "moisture_pct": .number(Double(m)), "raw_mv": .number(Double(Self.rawMv(pct: m))),
+                "seq": .number(Double(412 - k)), "moisture_pct": .number(Double(m)), "raw_mv": .number(Double(raw)),
                 "reading_valid": .bool(true), "needs_water": .bool(m < s.threshold), "dry_threshold_pct": .number(Double(s.threshold)),
                 "calibrated": .bool(s.calLearned ?? false), "cal_mode": .string("auto"), "cal_learned": .bool(s.calLearned ?? false),
                 "cal_dry_mv": .number(Double(s.calDryMv ?? 1500)), "cal_wet_mv": .number(Double(s.calWetMv ?? 1000)),
@@ -97,7 +101,8 @@ struct DemoBackend: SensorBackend {
                 "uptime_s": .number(Double(931220 - k * 7200)), "last_error": .string("ok"),
             ]
         }
-        let reports = (0..<24).map { SensorDebug.Report(t: now - Double($0) * 7200 - 600, payload: payload($0)) }
+        let count = idx == 2 ? 20 : 24  // the calibrating plant was inserted 40 h ago
+        let reports = (0..<count).map { SensorDebug.Report(t: now - Double($0) * 7200 - 600, payload: payload($0)) }
         return SensorDebug(deviceId: deviceId, firstSeen: now - 40 * 86400, lastSeen: now - 600,
                            lastPayload: payload(0), reports: reports)
     }
