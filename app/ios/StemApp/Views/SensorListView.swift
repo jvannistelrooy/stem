@@ -64,7 +64,12 @@ struct SensorListView: View {
                 case "detail": if let first = model.sensors.first { model.path = [first.deviceId] }
                 case "add", "calibrate": showAdd = true
                 case "settings": showSettings = true
-                case "tour": await tour()
+                case "tour":
+                    // Own task, started once: this .task is cancelled when a plant is opened and restarts on return.
+                    if !Self.tourStarted {
+                        Self.tourStarted = true
+                        Task { await tour() }
+                    }
                 default: break
                 }
             }
@@ -73,6 +78,8 @@ struct SensorListView: View {
 }
 
 extension SensorListView {
+    @MainActor private static var tourStarted = false
+
     /// Recording tour: list -> plant detail -> another plant -> add sensor (runs its own steps) -> settings.
     @MainActor func tour() async {
         await AppModel.pause(3.5)
