@@ -92,6 +92,15 @@ struct SensorDetailView: View {
             await load()
         }
         .task(id: range) { await load() }
+        .task {
+            guard AppModel.isTour else { return }
+            await AppModel.pause(2.5)
+            withAnimation { range = .day }
+            await AppModel.pause(2.2)
+            withAnimation { range = .month }
+            await AppModel.pause(2.2)
+            withAnimation { range = .week }
+        }
         .alert("Rename", isPresented: $renaming) {
             TextField("Name", text: $newName)
             Button("Save") { Task { await model.rename(deviceId, to: newName) } }

@@ -50,6 +50,7 @@ struct AddSensorView: View {
                 }
             }
             .interactiveDismissDisabled(busy)
+            .task { if AppModel.isTour && model.isDemo { await tour() } }
             .disabled(busy)
             .overlay { if busy { ProgressView().controlSize(.large) } }
         }
@@ -223,6 +224,51 @@ struct AddSensorView: View {
             }
         }
         step = .timeout
+    }
+}
+
+extension AddSensorView {
+    /// Recording tour (demo mode only): fills the form and runs every setup step with sample values.
+    @MainActor func tour() async {
+        func type(_ text: String, into field: (String) -> Void) async {
+            var s = ""
+            for ch in text { s.append(ch); field(s); await AppModel.pause(0.07) }
+        }
+        await AppModel.pause(1.5)
+        await type("Ficus, hallway") { name = $0 }
+        await AppModel.pause(0.6)
+        withAnimation { plant = .thirsty }
+        await AppModel.pause(0.8)
+        withAnimation { plant = .typical }
+        await AppModel.pause(0.6)
+        await type("k7Rm2xQp9aLw") { setupPassword = $0 }
+        await AppModel.pause(0.8)
+        busy = true
+        await AppModel.pause(1.8)
+        busy = false
+        cal = .init(pct: 4, rawMv: 1870, message: nil, calibrated: false)
+        withAnimation { step = .calibrate }
+        await AppModel.pause(2.5)
+        busy = true; await AppModel.pause(0.8); busy = false
+        withAnimation { cal = .init(pct: 0, rawMv: 1502, message: "✔ dry point saved: 1502 mV", calibrated: false); dryDone = true }
+        await AppModel.pause(2.5)
+        busy = true; await AppModel.pause(0.8); busy = false
+        withAnimation { cal = .init(pct: 97, rawMv: 905, message: "✔ wet point saved: 905 mV", calibrated: true); wetDone = true }
+        await AppModel.pause(2.5)
+        networks = ["Home", "Home-Guest", "Ziggo-2.4"]
+        ssid = "Home"
+        withAnimation { step = .wifi }
+        await AppModel.pause(1.2)
+        await type("garden-of-eden") { wifiPassword = $0 }
+        await AppModel.pause(1)
+        withAnimation { step = .waiting }
+        await AppModel.pause(3)
+        if var s = try? await DemoBackend().sensors().sensors.first {
+            s.name = name
+            withAnimation { step = .done(s) }
+        }
+        await AppModel.pause(4.5)
+        dismiss()
     }
 }
 

@@ -64,10 +64,35 @@ struct SensorListView: View {
                 case "detail": if let first = model.sensors.first { model.path = [first.deviceId] }
                 case "add", "calibrate": showAdd = true
                 case "settings": showSettings = true
+                case "tour": await tour()
                 default: break
                 }
             }
         }
+    }
+}
+
+extension SensorListView {
+    /// Recording tour: list -> plant detail -> another plant -> add sensor (runs its own steps) -> settings.
+    @MainActor func tour() async {
+        await AppModel.pause(3.5)
+        guard model.sensors.count > 0 else { return }
+        withAnimation { model.path = [model.sensors[0].deviceId] }
+        await AppModel.pause(9)
+        model.path = []
+        await AppModel.pause(2)
+        if model.sensors.count > 2 {
+            model.path = [model.sensors[2].deviceId]
+            await AppModel.pause(5)
+            model.path = []
+            await AppModel.pause(2)
+        }
+        showAdd = true
+        while showAdd { await AppModel.pause(0.3) }
+        await AppModel.pause(2)
+        showSettings = true
+        await AppModel.pause(6)
+        showSettings = false
     }
 }
 

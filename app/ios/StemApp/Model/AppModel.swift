@@ -31,6 +31,11 @@ final class AppModel {
 
     /// Screenshot automation (CI): launch with `-StemDemo YES -StemScreen list|detail|add|calibrate|settings`.
     static var screenshotScreen: String? { UserDefaults.standard.string(forKey: "StemScreen") }
+    /// `-StemScreen tour`: the app walks through every screen by itself (for screen recordings).
+    static var isTour: Bool { screenshotScreen == "tour" }
+
+    /// Sleep helper for the tour.
+    static func pause(_ seconds: Double) async { try? await Task.sleep(for: .milliseconds(Int(seconds * 1000))) }
 
     init() {
         if defaults.bool(forKey: "StemDemo") {
