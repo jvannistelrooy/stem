@@ -16,14 +16,16 @@ struct DemoBackend: SensorBackend {
     func sensors() async throws -> SensorList {
         let now = Date().timeIntervalSince1970
         let list = Self.plants.enumerated().map { i, p -> Sensor in
-            let m = Int(Self.moisture(base: p.base, t: now, seed: i))
-            return Sensor(deviceId: p.id, name: p.name, deviceName: p.name, firstSeen: now - 40 * 86400,
+            let learning = i == 2
+            let m = learning ? Int(Self.learningMoisture(t: now, now: now)) : Int(Self.moisture(base: p.base, t: now, seed: i))
+            return Sensor(deviceId: p.id, name: p.name, deviceName: p.name,
+                          firstSeen: learning ? now - 40 * 3600 : now - 40 * 86400,
                           lastSeen: now - Double(600 + i * 2400), online: true, moisturePct: m, readingValid: true,
-                          needsWater: m < p.thr, dryThresholdPct: p.thr, calibrated: true,
+                          needsWater: m < p.thr, dryThresholdPct: p.thr, calibrated: !learning,
                           batteryV: 3.5 + Double(p.batt) / 150, batteryPct: p.batt, lowBattery: p.batt < 25,
                           charging: false, usbPower: false, rssi: -58 - i * 9, fw: "1.6.0", trigger: "interval",
-                          lastError: "ok", calMode: "auto", calLearned: i != 2, calDryMv: 1576, calWetMv: i != 2 ? 880 : 1000,
-                          inSoil: true, rawMv: Self.rawMv(pct: m))
+                          lastError: "ok", calMode: "auto", calLearned: !learning, calDryMv: learning ? 1500 : 1576,
+                          calWetMv: learning ? 1000 : 880, inSoil: true, rawMv: learning ? 1500 - 5 * m : Self.rawMv(pct: m))
         }
         return SensorList(sensors: list, serverTime: now, staleAfterMin: 390)
     }
@@ -42,13 +44,21 @@ struct DemoBackend: SensorBackend {
         let now = Date().timeIntervalSince1970
         let step = 1800.0
         let n = Int(hours * 3600 / step)
-        let readings = (0...n).map { k -> Reading in
+        let learning = idx == 2  // the plant that is still calibrating: inserted 40 h ago, not watered yet
+        let inserted = now - 40 * 3600
+        let readings = (0...n).compactMap { k -> Reading? in
             let t = now - Double(n - k) * step
+            if learning {
+                guard t >= inserted else { return nil }
+                let m = Int(Self.learningMoisture(t: t, now: now))
+                return Reading(t: t, moisturePct: m, rawMv: 1500 - 5 * m)
+            }
             let m = Int(Self.moisture(base: p.base, t: t, seed: idx))
             return Reading(t: t, moisturePct: m, rawMv: Self.rawMv(pct: m))
         }
-        let reports = stride(from: 0, through: n, by: 4).map { k -> ReportPoint in
+        let reports = stride(from: 0, through: n, by: 4).compactMap { k -> ReportPoint? in
             let t = now - Double(n - k) * step
+            if learning && t < inserted { return nil }
             return ReportPoint(t: t, trigger: "interval", batteryV: 3.9, batteryPct: p.batt + (n - k) / 200,
                                rssi: -60, charging: false)
         }
@@ -59,6 +69,11 @@ struct DemoBackend: SensorBackend {
         var s = try await sensors().sensors.first { $0.deviceId == deviceId }!
         if let name { s.name = name }
         return s
+    }
+
+    /// Slow drying since insertion, no watering yet.
+    static func learningMoisture(t: Double, now: Double) -> Double {
+        52 - (40 - (now - t) / 3600) * 0.2 + sin(t / 3000) * 0.8
     }
 
     static func rawMv(pct: Int) -> Int { 1576 - (1576 - 880) * pct / 100 }

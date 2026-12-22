@@ -26,8 +26,8 @@ struct DebugView: View {
 
                 Section {
                     row("Mode", s.calMode ?? "firmware before 1.6.0")
-                    row("Dry = 0 %", s.calDryMv.map { "\($0) mV" })
-                    row("Wet = 100 %", s.calWetMv.map { "\($0) mV" })
+                    row("Dry point (0%)", s.calDryMv.map { "\($0) mV" })
+                    row("Wet point (100%)", s.calWetMv.map { "\($0) mV" })
                     row("Wet point learned", s.calLearned.map { $0 ? "yes" : "no, still the estimate (water once)" })
                 } header: { Text("Calibration") } footer: {
                     Text("Automatic calibration learns wet from the lowest steady reading after a watering and dry from the highest steady in-soil reading. To reset it for a new pot, set the sensor up again from the + button.")
@@ -134,12 +134,18 @@ struct RawChart: View {
             if let dry {
                 RuleMark(y: .value("Dry", dry))
                     .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 4])).foregroundStyle(.orange)
-                    .annotation(position: .top, alignment: .leading) { Text("dry \(dry)").font(.caption2).foregroundStyle(.orange) }
+                    .annotation(position: .top, alignment: .leading) { Text(verbatim: "dry \(dry) mV").font(.caption2).foregroundStyle(.orange) }
             }
             if let wet {
                 RuleMark(y: .value("Wet", wet))
                     .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 4])).foregroundStyle(.blue)
-                    .annotation(position: .bottom, alignment: .leading) { Text("wet \(wet)").font(.caption2).foregroundStyle(.blue) }
+                    .annotation(position: .bottom, alignment: .leading) { Text(verbatim: "wet \(wet) mV").font(.caption2).foregroundStyle(.blue) }
+            }
+        }
+        .chartYAxis {
+            AxisMarks { v in
+                AxisGridLine()
+                AxisValueLabel { if let i = v.as(Int.self) { Text(verbatim: "\(i)") } }
             }
         }
         .chartYAxisLabel("mV")

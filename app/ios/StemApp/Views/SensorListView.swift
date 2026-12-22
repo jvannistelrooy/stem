@@ -123,10 +123,11 @@ struct PlantCard: View {
             Text(sensor.name).font(.headline).lineLimit(2).multilineTextAlignment(.leading)
             VStack(alignment: .leading, spacing: 2) {
                 Text(sensor.statusText).font(.subheadline.weight(.medium)).foregroundStyle(sensor.status.color)
+                if sensor.isLearning {
+                    Label("Calibrating", systemImage: "wand.and.sparkles").font(.caption).foregroundStyle(.secondary)
+                }
                 if sensor.lowBattery {
-                    Text("Battery low").font(.caption.weight(.medium)).foregroundStyle(.red)
-                } else if sensor.isLearning {
-                    Text("Calibrating").font(.caption).foregroundStyle(.secondary)
+                    Label("Battery low", systemImage: "battery.25percent").font(.caption.weight(.medium)).foregroundStyle(.red)
                 }
             }
             HStack {
@@ -137,7 +138,8 @@ struct PlantCard: View {
             .font(.caption).foregroundStyle(.secondary).labelStyle(.titleAndIcon)
         }
         .padding()
-        .frame(maxWidth: .infinity, alignment: .leading)
+        // Fill the grid row so cards side by side are the same height.
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay {
             if sensor.status == .needsWater {
