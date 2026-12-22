@@ -126,9 +126,6 @@ struct PlantCard: View {
                 if sensor.isLearning {
                     Label("Calibrating", systemImage: "wand.and.sparkles").font(.caption).foregroundStyle(.secondary)
                 }
-                if sensor.lowBattery {
-                    Label("Battery low", systemImage: "battery.25percent").font(.caption.weight(.medium)).foregroundStyle(.red)
-                }
             }
             HStack {
                 BatteryLabel(sensor: sensor)

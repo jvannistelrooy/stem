@@ -82,11 +82,14 @@ struct BatteryLabel: View {
     var sensor: Sensor
     var body: some View {
         Label {
+            // Low battery: the percentage itself turns red (no separate "Battery low" line).
             Text(percentText(sensor.batteryPct))
+                .foregroundStyle(sensor.lowBattery ? Color.red : Color.secondary)
+                .fontWeight(sensor.lowBattery ? .semibold : nil)
         } icon: {
             Image(systemName: symbol).foregroundStyle(sensor.lowBattery ? Color.red : Color.secondary)
         }
-        .accessibilityLabel("Battery \(sensor.batteryPct ?? 0) percent\(sensor.charging ? ", charging" : "")")
+        .accessibilityLabel("Battery \(sensor.batteryPct ?? 0) percent\(sensor.lowBattery ? ", low" : "")\(sensor.charging ? ", charging" : "")")
     }
 
     var symbol: String {
