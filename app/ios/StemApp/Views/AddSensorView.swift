@@ -123,7 +123,7 @@ struct AddSensorView: View {
     @ViewBuilder private var timeout: some View {
         Section {
             Text("The sensor didn't report yet. Common causes: wrong Wi-Fi password, a 5 GHz-only network, or the server address isn't reachable from your Wi-Fi.")
-            Text("Unplug and re-plug USB-C, then try again. The light blinks fast for 1.5 seconds when a report fails.")
+            Text("Unplug and re-plug USB-C, then try again. Three short flashes mean the sensor has no connection.")
                 .foregroundStyle(.secondary)
             Button("Try Again") { step = .intro; error = nil }
         }
