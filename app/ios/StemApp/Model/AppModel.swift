@@ -47,7 +47,9 @@ final class AppModel {
         } else if defaults.bool(forKey: "demo") {
             mode = .demo
         } else if let s = defaults.string(forKey: "server"), let url = URL(string: s), let key = Keychain.get("appKey") {
-            mode = .relay(RelayConfig(server: url, key: key))
+            if url.scheme == "https" {
+                mode = .relay(RelayConfig(server: url, key: key, fingerprint: defaults.string(forKey: "serverFingerprint")))
+            }  // an old http:// pairing isn't used any more: pair again
         }
         loadCache()
         AppDelegate.onPushToken = { [weak self] token in
@@ -63,6 +65,7 @@ final class AppModel {
     func pair(_ config: RelayConfig) async throws {
         _ = try await RelayClient(config: config).info()  // validates URL + key
         defaults.set(config.server.absoluteString, forKey: "server")
+        defaults.set(config.fingerprint, forKey: "serverFingerprint")
         defaults.set(false, forKey: "demo")
         Keychain.set(config.key, for: "appKey")
         mode = .relay(config)
@@ -79,6 +82,7 @@ final class AppModel {
 
     func signOut() {
         defaults.removeObject(forKey: "server")
+        defaults.removeObject(forKey: "serverFingerprint")
         defaults.set(false, forKey: "demo")
         Keychain.set(nil, for: "appKey")
         mode = .unpaired

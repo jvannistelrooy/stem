@@ -32,7 +32,12 @@ enum RelayError: LocalizedError {
 
 struct RelayClient: SensorBackend {
     let config: RelayConfig
-    var session: URLSession = .shared
+    let session: URLSession
+
+    init(config: RelayConfig) {
+        self.config = config
+        session = PinnedSession.session(fingerprint: config.fingerprint)
+    }
 
     static let decoder: JSONDecoder = {
         let d = JSONDecoder()

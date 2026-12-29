@@ -8,8 +8,12 @@ the always-on mailbox in between:
                                                   |
                                                   +--APNs push--> iPhone ("Monstera needs water")
 
-No firmware change is needed: point the sensor's "Endpoint URL" at <public url>/api/stem and give it a
-device token issued by this relay (the iOS app does both during setup).
+Point the sensor's "Endpoint URL" at <public url>/api/stem and give it a device token issued by this relay (the
+iOS app does both during setup). Sensors only talk HTTPS (firmware 1.7.0+): run this behind Caddy (docker-compose.yml)
+or, on a home network without a domain name, with its own certificate: `python stem_relay.py` (see lan_tls.py).
+
+Firmware updates: files made by the firmware's tools/sign_firmware.py in DATA_DIR/firmware are offered to sensors in
+the reply to their report. The sensor checks the signature itself; the relay can't make it install anything else.
 
 Configuration (environment variables):
     STEM_DATA_DIR       where stem.db and the generated app key live (default ./data)
@@ -27,6 +31,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -36,8 +41,10 @@ from typing import Any, Optional
 from urllib.parse import quote
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+import lan_tls
 from push import Push
 
 log = logging.getLogger("stem-relay")
@@ -138,11 +145,13 @@ def load_app_key() -> str:
 
 
 def pairing_link(app_key: str) -> str:
-    return f"stem://pair?server={quote(PUBLIC_URL, safe='')}&key={quote(app_key, safe='')}"
+    link = f"stem://pair?server={quote(PUBLIC_URL, safe='')}&key={quote(app_key, safe='')}"
+    cert = lan_tls.current(DATA_DIR)
+    return link + (f"&fp={lan_tls.fingerprint(cert)}" if cert else "")
 
 
 def check_public_url() -> None:
-    """Sensors on firmware 1.5.1+ verify TLS against a public CA bundle and check the host name."""
+    """Sensors only connect over TLS and check the certificate and the host name."""
     import ipaddress
     from urllib.parse import urlparse
 
@@ -152,10 +161,11 @@ def check_public_url() -> None:
     except ValueError:
         is_ip = False
     if u.scheme == "http":
-        log.warning("STEM_PUBLIC_URL is plain http: fine on your own LAN, but the device token travels unencrypted.")
-    elif is_ip:
-        log.warning("STEM_PUBLIC_URL is https with an IP address: sensors that verify certificates (firmware 1.5.1+) "
-                    "will refuse it. Use a domain name with a public certificate (docker-compose + Caddy).")
+        log.error("STEM_PUBLIC_URL is plain http: sensors (firmware 1.7.0+) and the app refuse unencrypted connections. "
+                  "Use a domain with docker-compose + Caddy, or 'python stem_relay.py' on a home network.")
+    elif is_ip and not lan_tls.current(DATA_DIR):
+        log.warning("STEM_PUBLIC_URL is https with an IP address, but the relay has no certificate of its own: sensors "
+                    "will refuse it. Use a domain name (docker-compose + Caddy) or start with 'python stem_relay.py'.")
 
 
 def print_pairing(app_key: str) -> None:
@@ -173,6 +183,28 @@ def print_pairing(app_key: str) -> None:
 
 
 # ---------------------------------------------------------------------------------------------
+# Firmware updates
+# ---------------------------------------------------------------------------------------------
+def version_tuple(v: Any) -> Optional[tuple[int, ...]]:
+    return tuple(map(int, v.split("."))) if isinstance(v, str) and re.fullmatch(r"\d{1,5}(\.\d{1,5}){2}", v) else None
+
+
+def newest_firmware(folder: Path, board: Any) -> Optional[dict]:
+    """The newest signed update for this board, as written by tools/sign_firmware.py."""
+    best = None
+    for f in folder.glob("*.json"):
+        try:
+            o = json.loads(f.read_text())
+            image = f.with_suffix(".bin")
+            if (o["board"] == board and version_tuple(o["version"]) and image.stat().st_size == o["size"]
+                    and (best is None or version_tuple(o["version"]) > version_tuple(best["version"]))):
+                best = {k: o[k] for k in ("version", "board", "size", "sha256", "sig")} | {"path": image}
+        except (OSError, ValueError, KeyError, TypeError):
+            log.warning("ignored %s: not a signed update", f.name)
+    return best
+
+
+# ---------------------------------------------------------------------------------------------
 # App factory
 # ---------------------------------------------------------------------------------------------
 def create_app(db_path: Optional[Path] = None, app_key: Optional[str] = None, push: Optional[Push] = None,
@@ -180,9 +212,10 @@ def create_app(db_path: Optional[Path] = None, app_key: Optional[str] = None, pu
     db = DB(db_path or DATA_DIR / "stem.db")
     key = app_key or load_app_key()
     push = push or Push.from_env()
-    app = FastAPI(title="Stem relay", version="1.1.0")
+    app = FastAPI(title="Stem relay", version="1.2.0")
     app.state.db = db
     app.state.push = push
+    firmware_dir = (db_path.parent if db_path else DATA_DIR) / "firmware"
 
     def require_app(authorization: str = Header(default="")) -> None:
         if not secrets.compare_digest(authorization, f"Bearer {key}"):
@@ -200,7 +233,20 @@ def create_app(db_path: Optional[Path] = None, app_key: Optional[str] = None, pu
     def label(row: sqlite3.Row | dict) -> str:
         return row["display_name"] or row["name"] or f"Stem {row['device_id'][-6:].upper()}"
 
-    # ---------------- sensor ingest (firmware protocol, unchanged) ----------------------------
+    def check_sensor(token: str, dev: Optional[str]) -> None:
+        """Refuse unknown tokens. With a device id: also bind a new token to it, refuse another sensor's token."""
+        if SHARED_TOKEN and token and secrets.compare_digest(token, SHARED_TOKEN):
+            return
+        rows = db.q("SELECT * FROM device_tokens WHERE token=?", (token,)) if token else []
+        if not rows:
+            raise HTTPException(401, "unknown device token")
+        bound = rows[0]["device_id"]
+        if dev and bound and bound != dev:
+            raise HTTPException(403, "token belongs to another sensor")
+        if dev and not bound:
+            db.x("UPDATE device_tokens SET device_id=? WHERE token=?", (dev, token))
+
+    # ---------------- sensors ------------------------------------------------------------------
     @app.post("/api/stem")
     async def ingest(request: Request, x_device_token: str = Header(default=""),
                      authorization: str = Header(default="")):
@@ -213,17 +259,7 @@ def create_app(db_path: Optional[Path] = None, app_key: Optional[str] = None, pu
             raise HTTPException(400, "device_id missing")
         dev = p["device_id"].lower()[:32]
 
-        if SHARED_TOKEN and token and secrets.compare_digest(token, SHARED_TOKEN):
-            pass
-        else:
-            rows = db.q("SELECT * FROM device_tokens WHERE token=?", (token,)) if token else []
-            if not rows:
-                raise HTTPException(401, "unknown device token")
-            bound = rows[0]["device_id"]
-            if bound and bound != dev:
-                raise HTTPException(403, "token belongs to another sensor")
-            if not bound:
-                db.x("UPDATE device_tokens SET device_id=? WHERE token=?", (dev, token))
+        check_sensor(token, dev)
 
         now = time.time()
         events = store_report(db, dev, p, now)
@@ -235,7 +271,19 @@ def create_app(db_path: Optional[Path] = None, app_key: Optional[str] = None, pu
                 notify(f"{label(row)}: battery low", "Charge it over USB-C within a few days.", dev, kind)
             elif kind == "back_online":
                 pass  # silent: the app shows it
-        return {"ok": True}
+        reply: dict[str, Any] = {"ok": True}
+        fw, new = version_tuple(p.get("fw")), newest_firmware(firmware_dir, p.get("board")) if p.get("board") else None
+        if fw and new and version_tuple(new["version"]) > fw:
+            reply["update"] = {k: v for k, v in new.items() if k != "path"}
+        return reply
+
+    @app.get("/api/stem/firmware/{board}/{version}")
+    def firmware(board: str, version: str, x_device_token: str = Header(default="")):
+        check_sensor(x_device_token, None)
+        new = newest_firmware(firmware_dir, board)
+        if not new or new["version"] != version:
+            raise HTTPException(404, "no such firmware")
+        return FileResponse(new["path"], media_type="application/octet-stream")
 
     # ---------------- app API --------------------------------------------------------------------
     @app.get("/api/v1/sensors", dependencies=[Depends(require_app)])
@@ -300,7 +348,8 @@ def create_app(db_path: Optional[Path] = None, app_key: Optional[str] = None, pu
         sensor that reports with it."""
         tok = secrets.token_urlsafe(18)
         db.x("INSERT INTO device_tokens(token, created, label) VALUES (?,?,?)", (tok, time.time(), body.label))
-        return {"token": tok, "ingest_url": f"{PUBLIC_URL}/api/stem"}
+        # cert_pem: our own certificate, which the sensor must be told to trust. null = public certificate.
+        return {"token": tok, "ingest_url": f"{PUBLIC_URL}/api/stem", "cert_pem": lan_tls.current(DATA_DIR)}
 
     @app.get("/api/v1/device-tokens/{token}", dependencies=[Depends(require_app)])
     def token_status(token: str):
@@ -463,4 +512,12 @@ def sensor_json(r: sqlite3.Row) -> dict:
     }
 
 
-app = create_app() if os.environ.get("STEM_NO_AUTOAPP") != "1" else None
+app = create_app() if __name__ != "__main__" and os.environ.get("STEM_NO_AUTOAPP") != "1" else None
+
+if __name__ == "__main__":  # home network without a domain name: HTTPS with our own certificate
+    import uvicorn
+
+    cert_file, key_file = lan_tls.ensure(DATA_DIR, PUBLIC_URL)
+    os.environ["STEM_LAN_TLS"] = "1"
+    uvicorn.run(create_app(), host="0.0.0.0", port=lan_tls.port(PUBLIC_URL), ssl_certfile=str(cert_file),
+                ssl_keyfile=str(key_file))

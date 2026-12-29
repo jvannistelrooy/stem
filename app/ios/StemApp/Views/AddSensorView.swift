@@ -151,6 +151,7 @@ struct AddSensorView: View {
         token = tok
         try await Hotspot.join(password: setupPassword)
         var changes = ["url": tok.ingestUrl, "token": tok.token, "dry": String(plant.threshold)]
+        changes["url_ca"] = tok.certPem ?? "-"  // the relay's own certificate, or "-" = expect a public one
         if !name.trimmingCharacters(in: .whitespaces).isEmpty {
             changes["name"] = name.utf8Prefix(maxBytes: 64)  // firmware 1.5.3 limit: 64 bytes of UTF-8
         }

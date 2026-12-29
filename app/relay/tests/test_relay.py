@@ -156,3 +156,52 @@ def test_old_database_gets_payload_column(tmp_path):
     stem_relay.create_app(db, KEY, FakePush(), background=False)
     cols = [r[1] for r in sqlite3.connect(db).execute("PRAGMA table_info(reports)")]
     assert "payload" in cols
+
+
+# ---------------- firmware updates and encrypted-only connections (firmware 1.7.0) ----------------
+def put_firmware(app_dir, board="xiao_c6", version="1.7.1", image=b"\xe9image"):
+    d = app_dir / "firmware"
+    d.mkdir(exist_ok=True)
+    (d / f"{board}-{version}.bin").write_bytes(image)
+    (d / f"{board}-{version}.json").write_text(__import__("json").dumps(
+        {"version": version, "board": board, "size": len(image), "sha256": "ab" * 32, "sig": "cd" * 64}))
+
+
+def test_update_offer_and_download(env, tmp_path):
+    c, _, _ = env
+    h = {"X-Device-Token": token(c)}
+    now = PAYLOAD | {"fw": "1.7.0", "board": "xiao_c6", "update": "none"}
+    assert c.post("/api/stem", json=now, headers=h).json() == {"ok": True}
+    put_firmware(tmp_path, version="1.7.1")
+    put_firmware(tmp_path, version="1.10.0", image=b"\xe9newer image")
+    put_firmware(tmp_path, board="custom_c3", version="2.0.0")
+    (tmp_path / "firmware" / "junk.json").write_text("{")
+    up = c.post("/api/stem", json=now, headers=h).json()["update"]
+    assert up == {"version": "1.10.0", "board": "xiao_c6", "size": 12, "sha256": "ab" * 32, "sig": "cd" * 64}
+    url = "/api/stem/firmware/xiao_c6/1.10.0"
+    assert c.get(url).status_code == 401
+    r = c.get(url, headers=h)
+    assert r.content == b"\xe9newer image" and r.headers["content-length"] == "12"
+    assert c.get("/api/stem/firmware/xiao_c6/1.7.1", headers=h).status_code == 404
+    assert c.get("/api/stem/firmware/..%2f..%2ft.db/1.10.0", headers=h).status_code == 404
+    for same in ({"fw": "1.10.0"}, {"fw": "1.11.0"}, {"fw": "bad"}, {"board": "other"}):
+        assert "update" not in c.post("/api/stem", json=now | same, headers=h).json()
+    assert "update" not in c.post("/api/stem", json=PAYLOAD, headers=h).json()  # old firmware sends no board
+
+
+def test_lan_certificate(tmp_path, monkeypatch):
+    import lan_tls
+    with pytest.raises(SystemExit):
+        lan_tls.ensure(tmp_path, "http://192.168.1.10:8080")
+    cert, key = lan_tls.ensure(tmp_path, "https://192.168.1.10:8443")
+    assert key.stat().st_mode & 0o77 == 0
+    pem = cert.read_text()
+    assert lan_tls.ensure(tmp_path, "https://192.168.1.10:8443") and cert.read_text() == pem
+    with pytest.raises(SystemExit):
+        lan_tls.ensure(tmp_path, "https://192.168.1.11:8443")
+    assert lan_tls.current(tmp_path) is None  # behind Caddy: not used
+    monkeypatch.setenv("STEM_LAN_TLS", "1")
+    monkeypatch.setattr(stem_relay, "DATA_DIR", tmp_path)
+    assert stem_relay.pairing_link("k").endswith("&fp=" + lan_tls.fingerprint(pem))
+    c = TestClient(stem_relay.create_app(tmp_path / "t.db", KEY, FakePush(), background=False))
+    assert c.post("/api/v1/device-tokens", json={}, headers=H).json()["cert_pem"] == pem

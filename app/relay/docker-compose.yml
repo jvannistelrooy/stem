@@ -1,5 +1,5 @@
 # Relay + Caddy (automatic HTTPS from Let's Encrypt, ZeroSSL as fallback; both chain to roots in the
-# sensor's ESP-IDF CA bundle, so sensors on firmware 1.5.1+ accept it). Needs a domain name pointing at this machine
+# sensor's ESP-IDF CA bundle, so the sensors accept it). Needs a domain name pointing at this machine
 # and ports 80/443 open. Put your values in .env (see .env.example), then: docker compose up -d
 services:
   relay:

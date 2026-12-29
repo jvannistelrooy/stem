@@ -4,7 +4,7 @@ import FoundationNetworking  // Linux (CI checks only)
 #endif
 
 /// Talks to the sensor's own setup portal (WiFiManager 2.0.17 + Stem's /cal page, firmware portal.cpp)
-/// while the phone is joined to the sensor's "Stem-XXXXXX" hotspot. It only uses the routes the
+/// while the phone is joined to the sensor's "Stem-XXXXXX" hotspot (plain HTTP inside its WPA2-encrypted Wi-Fi). It only uses the routes the
 /// browser uses, so the firmware does not change:
 ///   GET  /param          settings form (current values)
 ///   POST /paramsave      save settings (all fields must be sent: a missing field is stored empty)
@@ -25,8 +25,8 @@ struct PortalClient: Sendable {
 
     /// Field names of the settings form in portal.cpp, with the firmware defaults (config.h).
     static let paramDefaults: [String: String] = [
-        "name": "", "url": "", "token": "", "mq_host": "", "mq_port": "1883", "mq_user": "", "mq_pass": "",
-        "mq_pfx": "stem", "meas": "30", "rep": "120", "delta": "5", "dry": "30", "exc": "1000", "ant": "int",
+        "name": "", "url": "", "token": "", "url_ca": "", "upd": "auto", "mq_host": "", "mq_port": "8883", "mq_user": "", "mq_pass": "",
+        "mq_ca": "", "mq_pfx": "stem", "meas": "30", "rep": "120", "delta": "5", "dry": "30", "exc": "1000", "ant": "int",
     ]
 
     enum PortalError: LocalizedError {
