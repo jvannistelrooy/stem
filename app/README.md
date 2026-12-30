@@ -12,7 +12,7 @@ app/
 
 ## 1. Why a relay (architecture)
 
-The sensor sleeps ~99.9 % of the time. It wakes every 30 min to measure and only turns Wi-Fi on to
+The sensor sleeps ~99.9 % of the time. It wakes every 15 min to measure and only turns Wi-Fi on to
 **push** a report (every 2 h, sooner when moisture moves 5 %, when the plant needs water, or when the battery
 gets low). Nothing can connect *to* it, so the phone can't poll it. Something always-on must receive the
 reports. That is the relay:
@@ -23,8 +23,8 @@ Stem sensor --HTTPS POST /api/stem (X-Device-Token)--> relay (SQLite) <--HTTPS /
                                                          +--Apple push--> "Monstera needs water"
 ```
 
-* The relay stores every reading (the firmware sends all 30-min measurements since the last report in
-  `history`, so the app gets a 30-min-resolution graph from 2-hourly reports), de-duplicates resends, and
+* The relay stores every reading (the firmware sends all 15-min measurements since the last report in
+  `history`, so the app gets a 15-min-resolution graph from 2-hourly reports), de-duplicates resends, and
   sends a push notification when a plant starts needing water, when a battery gets low, and when a sensor
   has been silent for 6.5 h (3 missed reports).
 * The app reads the relay, shows the plants, graphs, battery and signal, and does the whole sensor setup.

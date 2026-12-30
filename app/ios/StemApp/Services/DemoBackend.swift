@@ -42,7 +42,7 @@ struct DemoBackend: SensorBackend {
         let idx = Self.plants.firstIndex { $0.id == deviceId } ?? 0
         let p = Self.plants[idx]
         let now = Date().timeIntervalSince1970
-        let step = 1800.0
+        let step = 900.0
         let n = Int(hours * 3600 / step)
         let learning = idx == 2  // the plant that is still calibrating: inserted 40 h ago, not watered yet
         let inserted = now - 40 * 3600
@@ -56,10 +56,10 @@ struct DemoBackend: SensorBackend {
             let m = Int(Self.moisture(base: p.base, t: t, seed: idx))
             return Reading(t: t, moisturePct: m, rawMv: Self.rawMv(pct: m))
         }
-        let reports = stride(from: 0, through: n, by: 4).compactMap { k -> ReportPoint? in
+        let reports = stride(from: 0, through: n, by: 8).compactMap { k -> ReportPoint? in
             let t = now - Double(n - k) * step
             if learning && t < inserted { return nil }
-            return ReportPoint(t: t, trigger: "interval", batteryV: 3.9, batteryPct: p.batt + (n - k) / 200,
+            return ReportPoint(t: t, trigger: "interval", batteryV: 3.9, batteryPct: p.batt + (n - k) / 400,
                                rssi: -60, charging: false)
         }
         return SensorHistory(readings: readings, reports: reports)
@@ -97,7 +97,7 @@ struct DemoBackend: SensorBackend {
                 "in_soil": .bool(true), "battery_v": .number(3.91 - Double(k) * 0.002), "battery_pct": .number(Double(s.batteryPct ?? 80)),
                 "low_battery": .bool(false), "charging": .bool(false), "usb_power": .bool(false),
                 "rssi": .number(Double((s.rssi ?? -60) - k % 4)), "wake": .string("timer"),
-                "trigger": .string(k % 5 == 3 ? "delta" : "interval"), "boot_count": .number(Double(2210 - k * 4)),
+                "trigger": .string(k % 5 == 3 ? "delta" : "interval"), "boot_count": .number(Double(2210 - k * 8)),
                 "uptime_s": .number(Double(931220 - k * 7200)), "last_error": .string("ok"),
             ]
         }

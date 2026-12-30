@@ -19,7 +19,7 @@ PAYLOAD = {
     "moisture_pct": 27, "raw_mv": 1834, "reading_valid": True, "needs_water": True, "dry_threshold_pct": 30,
     "calibrated": True, "battery_v": 3.91, "battery_pct": 79, "low_battery": False, "charging": False,
     "usb_power": False, "rssi": -63, "wake": "timer", "trigger": "dry", "boot_count": 517, "uptime_s": 931220,
-    "last_error": "ok", "history": [[5400, 33, 1752], [3600, 31, 1779], [1800, 29, 1805], [0, 27, 1834]],
+    "last_error": "ok", "history": [[2700, 33, 1752], [1800, 31, 1779], [900, 29, 1805], [0, 27, 1834]],
 }
 
 
@@ -102,6 +102,15 @@ def test_watered_then_dry_again_alerts_again(env):
     c.post("/api/stem", json=dict(PAYLOAD, needs_water=False, moisture_pct=70, history=[]), headers=hdr)
     c.post("/api/stem", json=dict(PAYLOAD, history=[]), headers=hdr)
     assert [k for _, k in fp.sent] == ["needs_water", "needs_water"]
+
+
+def test_full_day_of_readings_in_one_report(env):
+    # 24 h without connection at 15 min per reading: 96 rows arrive at once, and the next report overlaps nothing
+    c, _, _ = env
+    hdr = {"X-Device-Token": token(c)}
+    c.post("/api/stem", json=dict(PAYLOAD, history=[[900 * i, 40, 1700] for i in range(95, -1, -1)]), headers=hdr)
+    h = c.get("/api/v1/sensors/a1b2c3d4e5f6/history?hours=48", headers=H).json()
+    assert len(h["readings"]) == 96
 
 
 def test_low_battery_and_offline(env):
