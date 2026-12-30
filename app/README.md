@@ -1,7 +1,8 @@
 # Stem iOS app + relay
 
 A native SwiftUI iPhone app for the Stem soil sensor, plus the small server ("relay") it needs.
-**No firmware change**: it uses the sensor's existing HTTPS POST JSON report and its existing setup hotspot.
+It uses the sensor's HTTPS POST JSON report and its setup hotspot. App 1.2 and relay 1.2 go with **firmware 1.7.0**,
+which only makes encrypted, certificate-checked connections.
 
 ```
 app/
@@ -11,7 +12,7 @@ app/
 
 ## 1. Why a relay (architecture)
 
-The sensor sleeps ~99.9 % of the time. It wakes every 30 min to measure and only turns Wi-Fi on to
+The sensor sleeps ~99.9 % of the time. It wakes every 15 min to measure and only turns Wi-Fi on to
 **push** a report (every 2 h, sooner when moisture moves 5 %, when the plant needs water, or when the battery
 gets low). Nothing can connect *to* it, so the phone can't poll it. Something always-on must receive the
 reports. That is the relay:
@@ -22,8 +23,8 @@ Stem sensor --HTTPS POST /api/stem (X-Device-Token)--> relay (SQLite) <--HTTPS /
                                                          +--Apple push--> "Monstera needs water"
 ```
 
-* The relay stores every reading (the firmware sends all 30-min measurements since the last report in
-  `history`, so the app gets a 30-min-resolution graph from 2-hourly reports), de-duplicates resends, and
+* The relay stores every reading (the firmware sends all 15-min measurements since the last report in
+  `history`, so the app gets a 15-min-resolution graph from 2-hourly reports), de-duplicates resends, and
   sends a push notification when a plant starts needing water, when a battery gets low, and when a sensor
   has been silent for 6.5 h (3 missed reports).
 * The app reads the relay, shows the plants, graphs, battery and signal, and does the whole sensor setup.
@@ -65,27 +66,31 @@ Pick one:
 * **Small VPS with a domain (recommended, works away from home)**: copy `relay/` to the server,
   `cp .env.example .env`, fill in your domain, `docker compose up -d`. Caddy gets an HTTPS certificate
   automatically. Any €4-5/month VPS is plenty (Hetzner, DigitalOcean, ...).
-* **At home (Raspberry Pi / NAS / always-on PC)**: `docker build -t stem-relay . && docker run -d -p 8080:8080 -v $PWD/data:/data -e STEM_PUBLIC_URL=http://<pi-ip>:8080 stem-relay`.
-  Sensors and the app reach it on your LAN over plain HTTP (see the HTTPS note below); from outside only via a VPN such as Tailscale. Push notifications still
-  arrive anywhere (Apple delivers them).
-* **Quick test on a laptop**: `pip install -r requirements.txt && STEM_PUBLIC_URL=http://<laptop-ip>:8080 uvicorn stem_relay:app --host 0.0.0.0 --port 8080`
+* **At home (Raspberry Pi / NAS / always-on PC), no domain needed**: in `relay/`, `pip install -r requirements.txt`, then
+  `STEM_PUBLIC_URL=https://<pi-ip>:8443 python stem_relay.py`. The relay makes its own certificate for that address.
+  Pair the app by scanning the QR code (it carries the certificate's fingerprint); the app gives the certificate to each
+  sensor during setup. Give the Pi a fixed IP address in your router: a new address needs a new certificate, and then
+  the app and every sensor have to be set up again. From outside your home use a VPN such as Tailscale. Push
+  notifications still arrive anywhere (Apple delivers them).
+  Docker: `docker build -t stem-relay . && docker run -d -p 8443:8443 -v $PWD/data:/data -e STEM_PUBLIC_URL=https://<pi-ip>:8443 stem-relay python stem_relay.py`.
 
-**HTTPS and the sensor's certificate check.** The sensor (firmware 1.5.1+, prototype `xiao_c6` build) only accepts
-a certificate that chains to a root in ESP-IDF's CA bundle. Caddy's automatic certificates do: Let's Encrypt chains to
-ISRG Root X1/X2, and its fallback ZeroSSL chains to USERTrust/Sectigo, all in the bundle (even ESP-IDF's smaller
-"common" list). The sensor checks the name, so `STEM_PUBLIC_URL` must use the same domain as the certificate
-(no IP addresses). Not supported with verification: self-signed certificates, a private CA, `https://<ip>`.
-For those, or for the custom_c3 build (no CA bundle), the only option is `set tls insecure` in the sensor's USB console
-(the setup portal and the app can't set it), which turns the check off. The sensor has no clock, so it doesn't check
-expiry dates; Caddy renews certificates on its own anyway.
+**Encrypted connections only.** The sensor (firmware 1.7.0+) and the app refuse `http://`, and nothing can switch the
+certificate check off. A server needs either
+* a certificate from a public authority on a real domain name. Caddy's automatic certificates work: Let's Encrypt chains
+  to ISRG Root X1/X2 and its fallback ZeroSSL to USERTrust/Sectigo, all in the sensor's list. Or
+* its own certificate that the sensor was given during setup (the home option above, the *Own server certificate* field
+  in the setup page, or `set url_cert` on the USB console).
 
-At home without a domain: use plain `http://<pi-ip>:8080` on your own Wi-Fi (no certificate needed; the device
-token then travels unencrypted on your LAN and the console warns about it), or give the Pi a real domain and
-certificate (e.g. Caddy with a DNS challenge) for full verification. The iPhone app also refuses self-signed
-certificates, so the same rule applies to it.
+The name or IP address in the URL must be in the certificate. The sensor has no clock, so it doesn't check expiry dates.
+
+**Firmware updates.** Put the two files made by the firmware's `tools/sign_firmware.py sign` in `data/firmware/`. Every
+sensor with an older version gets the update offered in the reply to its next report, checks the signature, installs it
+(on USB power, or with the battery above 3.7 V) and goes back to the old version if the new one can't deliver a report.
+The app's Debug screen shows the result in the field `update`. The relay can't make a sensor install anything that isn't
+signed with your key.
 
 On start it logs the pairing link + QR code (`docker compose logs relay`). The app key is saved in
-`data/app_key`. Tests: `pip install pytest && python -m pytest relay/tests` (8 tests, including the exact payload
+`data/app_key`. Tests: `pip install pytest && python -m pytest relay/tests` (12 tests, including the exact payload
 from the firmware README).
 
 Sensors set up over USB instead of the app: set `STEM_SHARED_TOKEN` and use `set url https://<domain>/api/stem`
@@ -124,21 +129,23 @@ it from `project.yml`.
 * The setup-portal automation uses the same web pages as a browser (WiFiManager 2.0.17 routes `/param`,
   `/paramsave`, `/wifi`, `/wifisave`, `/exit` and Stem's `/cal`). If WiFiManager is upgraded, re-run
   `ios/Tests/ParserCheck`.
-* Since firmware 1.5.1 the sensor **verifies the server's TLS certificate** against the CA bundle built into
-  ESP-IDF (Mozilla list). The relay therefore needs a certificate from a public CA on a real domain name, which the
-  docker-compose setup does (section 3). The per-sensor token still authenticates the sensor, and the relay binds each
-  token to the first sensor that uses it.
+* Firmware 1.7.0+ only connects over TLS and checks the certificate (section 3). The per-sensor token still
+  authenticates the sensor, and the relay binds each token to the first sensor that uses it.
+* The app talks to the sensor's setup page over plain HTTP inside the sensor's own WPA2-encrypted hotspot, which has a
+  random password per sensor. HTTPS there would only add a certificate warning in browsers.
 * Matter / HomeKit is not part of this app (discussed separately).
 
 ## 6. What was tested, and what not
 
-* Relay: 8 automated tests pass (ingest with the firmware's exact payload and headers, token binding, history
+* Relay: 12 automated tests pass (ingest with the firmware's exact payload and headers, token binding, history
   de-duplication, needs-water re-alert after watering, low battery, offline detection, app API auth). Started with
   uvicorn and answered requests.
 * App logic (models, relay client, portal HTML parsing against WiFiManager 2.0.17's real templates and the Stem
   `/cal` page, pairing links, demo data) compiles with Swift 6.0 and all checks in `ios/Tests/ParserCheck` pass.
-* **Not yet built in Xcode or run on an iPhone** (no Mac here): SwiftUI views were syntax-checked only. Expect
-  possibly a few small compile fixes on first build. Not tested against real sensor hardware (none built yet).
+* 1.2 (certificate pinning for a home relay, `PinnedSession.swift`): the fingerprint check itself needs iOS and has
+  **not been compiled in Xcode or tried on a phone yet**. The rest of the changed logic passes the checks on Linux.
+* App 1.1 compiled in Xcode 27.3 and ran in the iPhone 17 Simulator with demo data (22 Dec). Not yet run on a real
+  iPhone or against real sensor hardware (none built yet).
 
 Recording: `ios/scripts/record-tour.sh out.mp4 [light|dark]` builds the app, records a ~1 min automatic tour in
 the iPhone Simulator (launch argument `-StemDemo YES -StemScreen tour`) and saves stills of each screen.

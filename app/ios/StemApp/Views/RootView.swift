@@ -48,7 +48,7 @@ struct PairView: View {
                 } header: {
                     Text("Connect to your server")
                 } footer: {
-                    Text("Easiest: scan the QR code that the server prints at start-up with the iPhone camera. That opens this app and fills both fields.")
+                    Text("Easiest: scan the QR code that the server prints at start-up with the iPhone camera. That opens this app and fills both fields. A server on your home network without a domain name can only be paired this way.")
                 }
                 if let error {
                     Section { Text(error).foregroundStyle(.red) }
@@ -64,7 +64,7 @@ struct PairView: View {
     }
 
     private func connect() async {
-        guard let url = RelayConfig.normalize(server) else { error = "That doesn't look like a server address."; return }
+        guard let url = RelayConfig.normalize(server) else { error = "Enter an https:// address, e.g. stem.example.com. Unencrypted http:// isn't supported."; return }
         busy = true
         defer { busy = false }
         do {

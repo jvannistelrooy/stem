@@ -71,7 +71,7 @@ struct SensorDetailView: View {
             } header: {
                 Text("Soil Moisture")
             } footer: {
-                Text("Measured every 30 minutes. The dashed line is \"needs water\" (\(percentText(s.threshold))).")
+                Text("Measured every 15 minutes. The dashed line is \"needs water\" (\(percentText(s.threshold))).")
             }
 
             if let history, history.reports.contains(where: { $0.batteryPct != nil }) {

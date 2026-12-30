@@ -2,7 +2,7 @@ FROM python:3.12-slim
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY stem_relay.py push.py ./
+COPY stem_relay.py lan_tls.py push.py ./
 ENV STEM_DATA_DIR=/data
 VOLUME /data
 EXPOSE 8080

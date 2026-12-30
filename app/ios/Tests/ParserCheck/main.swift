@@ -1,6 +1,6 @@
 // Linux/macOS command-line check of the pure logic (portal HTML parsing, relay JSON decoding, pairing links).
 // Run from ios/:  swiftc -o /tmp/check StemApp/Model/Models.swift StemApp/Services/RelayClient.swift \
-//                   StemApp/Services/PortalClient.swift StemApp/Services/DemoBackend.swift Tests/ParserCheck/main.swift && /tmp/check
+//                   StemApp/Services/PinnedSession.swift StemApp/Services/PortalClient.swift StemApp/Services/DemoBackend.swift Tests/ParserCheck/main.swift && /tmp/check
 import Foundation
 
 var failures = 0
@@ -78,7 +78,9 @@ do {
 
 do {
     let t = try RelayClient.decoder.decode(DeviceToken.self, from: Data(#"{"token":"abc","ingest_url":"https://x/api/stem"}"#.utf8))
-    check(t.ingestUrl == "https://x/api/stem", "token")
+    check(t.ingestUrl == "https://x/api/stem" && t.certPem == nil, "token")
+    let t2 = try RelayClient.decoder.decode(DeviceToken.self, from: Data(#"{"token":"abc","ingest_url":"https://x","cert_pem":"-----BEGIN CERTIFICATE-----\nAA+/=\n-----END CERTIFICATE-----\n"}"#.utf8))
+    check(PortalParser.formEncode(["url_ca": t2.certPem ?? "-"]) == "url_ca=-----BEGIN%20CERTIFICATE-----%0AAA%2B%2F%3D%0A-----END%20CERTIFICATE-----%0A", "cert form")
     let st = try RelayClient.decoder.decode(TokenStatus.self, from: Data(#"{"device_id":null,"sensor":null}"#.utf8))
     check(st.deviceId == nil, "token status")
 } catch { check(false, "decode token: \(error)") }
@@ -86,7 +88,12 @@ do {
 let pair = RelayConfig(pairingURL: URL(string: "stem://pair?server=https%3A%2F%2Fstem.example.com%2F&key=Yx-S_f")!)
 check(pair?.server.absoluteString == "https://stem.example.com" && pair?.key == "Yx-S_f", "pair \(String(describing: pair))")
 check(RelayConfig.normalize("stem.example.com//")?.absoluteString == "https://stem.example.com", "normalize")
-check(RelayConfig.normalize("http://192.168.1.10:8080")?.absoluteString == "http://192.168.1.10:8080", "normalize http")
+check(RelayConfig.normalize("http://192.168.1.10:8080") == nil && RelayConfig.normalize("HTTP://stem.example.com") == nil, "no unencrypted server")
+check(RelayConfig(pairingURL: URL(string: "stem://pair?server=http%3A%2F%2Fstem.example.com&key=k")!) == nil, "no unencrypted pairing")
+let fp = String(repeating: "ab", count: 32)
+let lan = RelayConfig(pairingURL: URL(string: "stem://pair?server=https%3A%2F%2F192.168.1.10%3A8443&key=k&fp=\(fp.uppercased())")!)
+check(lan?.server.absoluteString == "https://192.168.1.10:8443" && lan?.fingerprint == fp && pair?.fingerprint == nil, "home pairing \(String(describing: lan))")
+check(RelayConfig(pairingURL: URL(string: "stem://pair?server=stem.local&key=k&fp=abc")!) == nil, "bad fingerprint")
 check(RelayConfig(pairingURL: URL(string: "https://evil/pair?server=x&key=y")!) == nil, "scheme")
 
 // Demo curve stays in range

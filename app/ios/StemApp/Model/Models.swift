@@ -196,6 +196,8 @@ func prettyJSON(_ dict: [String: JSONValue]) -> String {
 struct DeviceToken: Codable, Sendable {
     var token: String
     var ingestUrl: String
+    /// The relay's own certificate when it runs at home without a domain; the sensor must be told to trust it.
+    var certPem: String? = nil
 }
 
 struct TokenStatus: Codable, Sendable {
@@ -211,14 +213,17 @@ struct RelayInfo: Codable, Sendable {
     var staleAfterMin: Int
 }
 
-/// Server URL + app key, from the relay's pairing link: stem://pair?server=<url>&key=<key>
+/// Server URL + app key, from the relay's pairing link: stem://pair?server=<url>&key=<key>[&fp=<sha256>]
 struct RelayConfig: Equatable, Sendable {
     var server: URL
     var key: String
+    /// SHA-256 of the relay's own certificate (hex). nil = the server has a public certificate.
+    var fingerprint: String?
 
-    init(server: URL, key: String) {
+    init(server: URL, key: String, fingerprint: String? = nil) {
         self.server = server
         self.key = key
+        self.fingerprint = fingerprint
     }
 
     init?(pairingURL url: URL) {
@@ -228,15 +233,18 @@ struct RelayConfig: Equatable, Sendable {
               let k = items.first(where: { $0.name == "key" })?.value, !k.isEmpty,
               let server = RelayConfig.normalize(s)
         else { return nil }
-        self.init(server: server, key: k)
+        let fp = items.first(where: { $0.name == "fp" })?.value?.lowercased()
+        if let fp, fp.range(of: "^[0-9a-f]{64}$", options: .regularExpression) == nil { return nil }
+        self.init(server: server, key: k, fingerprint: fp)
     }
 
-    /// "stem.example.com" -> https://stem.example.com ; strips trailing slashes.
+    /// "stem.example.com" -> https://stem.example.com ; strips trailing slashes. nil for http://: always encrypted.
     static func normalize(_ raw: String) -> URL? {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         while s.hasSuffix("/") { s.removeLast() }
         if s.isEmpty { return nil }
-        if !s.lowercased().hasPrefix("http://") && !s.lowercased().hasPrefix("https://") { s = "https://" + s }
+        if s.lowercased().hasPrefix("http://") { return nil }
+        if !s.lowercased().hasPrefix("https://") { s = "https://" + s }
         guard let u = URL(string: s), u.host != nil else { return nil }
         return u
     }
