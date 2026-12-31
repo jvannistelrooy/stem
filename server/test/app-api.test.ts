@@ -20,6 +20,10 @@ test('every route except the health check needs the app key', async (t) => {
     ['GET', `/api/v1/device-tokens/${token}`],
     ['POST', '/api/v1/push'],
     ['DELETE', `/api/v1/push/${'ab'.repeat(32)}`],
+    ['PUT', '/api/v1/firmware/xiao_c6/2.0.0'],
+    ['DELETE', '/api/v1/firmware/xiao_c6'],
+    ['GET', '/api/v1/does-not-exist'],
+    ['GET', '/'],
   ] as const;
   for (const [method, url] of routes) {
     for (const headers of [{}, { authorization: 'Bearer wrong' }, { authorization: `Bearer ${token}` }]) {
@@ -153,7 +157,7 @@ test('debug returns the reports as sent, newest first', async (t) => {
 });
 
 test('the setup flow: get a token, wait, see the first report arrive', async (t) => {
-  const s = await setup(t, { certPem: 'CERT' });
+  const s = await setup(t);
   const created = await s.app.inject({
     method: 'POST',
     url: '/api/v1/device-tokens',
@@ -161,7 +165,7 @@ test('the setup flow: get a token, wait, see the first report arrive', async (t)
     payload: { label: 'Monstera' },
   });
   const { token, ingest_url, cert_pem } = created.json();
-  assert.deepEqual([ingest_url, cert_pem], ['https://stem.example.com/api/stem', 'CERT']);
+  assert.deepEqual([ingest_url, cert_pem], ['https://stem.example.com/api/stem', null]);
   const status = `/api/v1/device-tokens/${token}`;
   assert.deepEqual((await s.get(status)).body, { device_id: null, sensor: null });
   await s.report(token, fixture('1.9.1'));
@@ -198,30 +202,42 @@ test('info tells the app about this server', async (t) => {
   });
 });
 
-test('limits requests per minute, also for unknown pages', async (t) => {
+test('limits requests per caller per minute, also with a wrong key', async (t) => {
   const s = await setup(t, { rateLimitPerMin: 3 });
-  const codes = [];
-  for (let i = 0; i < 4; i++) codes.push((await s.app.inject('/nope')).statusCode);
-  assert.deepEqual(codes, [404, 404, 404, 429]);
-  assert.equal((await s.app.inject('/api/v1/sensors')).statusCode, 429);
-  assert.equal((await s.app.inject('/healthz')).statusCode, 200);
+  const from = async (caller: string) =>
+    (await s.app.inject({ url: '/api/v1/sensors', headers: { 'cf-connecting-ip': caller } })).statusCode;
+  assert.deepEqual(
+    [await from('a'), await from('a'), await from('a'), await from('a')],
+    [401, 401, 401, 429],
+  );
+  assert.equal(await from('b'), 401);
+  assert.equal(
+    (await s.app.inject({ url: '/healthz', headers: { 'cf-connecting-ip': 'a' } })).statusCode,
+    200,
+  );
+  s.clock.now += MINUTE;
+  assert.equal(await from('a'), 401);
 });
 
-test('limits each caller behind a proxy separately, and ignores a forged address', async (t) => {
-  const s = await setup(t, { rateLimitPerMin: 1 });
-  const from = async (forwarded: string, remoteAddress: string) =>
-    (await s.app.inject({ url: '/nope', headers: { 'x-forwarded-for': forwarded }, remoteAddress }))
-      .statusCode;
-  assert.equal(await from('203.0.113.1', '172.18.0.2'), 404);
-  assert.equal(await from('203.0.113.2', '172.18.0.2'), 404);
-  assert.equal(await from('198.51.100.9, 203.0.113.2', '172.18.0.2'), 429); // the caller made up the first one
-  assert.equal(await from('203.0.113.3', '203.0.113.50'), 404); // no proxy: a direct caller
-  assert.equal(await from('203.0.113.4', '203.0.113.50'), 429);
+test('answers 404 for an address that does not exist', async (t) => {
+  assert.equal((await (await setup(t)).get('/api/v1/nope')).status, 404);
+});
+
+test('the log has the route, but no keys, tokens or names', async (t) => {
+  const s = await setup(t);
+  const token = await s.newToken();
+  await s.report(token, fixture('1.9.1'));
+  await s.get(`/api/v1/device-tokens/${token}`);
+  const log = s.logged.join('\n');
+  assert.match(log, /"route":"\/api\/v1\/device-tokens\/:token"/);
+  assert.match(log, new RegExp(`"device_id":"${DEVICE}"`));
+  for (const secret of [token, appAuth.authorization.slice(7), 'Monstera'])
+    assert.equal(log.includes(secret), false);
 });
 
 test('hides the details of an internal error', async (t) => {
   const s = await setup(t);
-  s.store.close();
+  s.db.close();
   const r = await s.app.inject({ url: '/api/v1/sensors', headers: appAuth });
   assert.deepEqual([r.statusCode, r.json()], [500, { error: 'internal error' }]);
   assert.equal((await s.app.inject('/healthz')).statusCode, 503);

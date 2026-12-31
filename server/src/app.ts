@@ -1,193 +1,163 @@
 /** The HTTP side: who may call what, checking input, and the JSON the sensors and the app expect. */
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import rateLimit from '@fastify/rate-limit';
-import Fastify, {
-  type FastifyError,
-  type FastifyInstance,
-  type FastifyRequest,
-  LogController,
-} from 'fastify';
+import { type Context, Hono } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
+import { HTTPException } from 'hono/http-exception';
+import { routePath } from 'hono/route';
 import packageJson from '../package.json' with { type: 'json' };
 import { flag, InvalidInput, isWhole, object, text } from './check.ts';
-import { newestFirmware, updateFor } from './firmware.ts';
+import { checkFirmware, isNewer, MAX_IMAGE_BYTES } from './firmware.ts';
+import { requestLimit } from './limit.ts';
+import { errorText, type Log } from './log.ts';
 import { alertMessage, sensorName } from './messages.ts';
 import type { Notification } from './push.ts';
 import { parseReport } from './report.ts';
 import type { SensorRow, Store } from './store.ts';
 
-declare module 'fastify' {
-  interface FastifyContextConfig {
-    /** Who may use this route. Left out means only the app. */
-    access?: 'app' | 'sensor' | 'public';
-  }
-  interface FastifyRequest {
-    /** Set on sensor routes, after the token was checked. */
-    sensorToken: string;
-    /** For the log. */
-    deviceId: string | null;
-  }
-}
-
 export interface AppOptions {
   store: Store;
   appKey: string;
-  publicUrl: string;
-  /** Our own certificate, which sensors must be told to trust. null: a public certificate. */
-  certPem: string | null;
-  dataDir: string;
   staleAfterMin: number;
-  /** Read the caller's address from the proxy's header. Only used for the request limit. */
-  behindProxy: boolean;
   rateLimitPerMin: number;
   pushConfigured: boolean;
   /** Must return at once: a waiting sensor keeps its radio on. */
   notify: (n: Notification) => void;
+  log: Log;
   now?: () => number;
-  log?: boolean;
-  https?: { cert: string; key: string };
 }
 
-class HttpError extends Error {
-  readonly statusCode: number;
-  constructor(statusCode: number, message: string) {
-    super(message);
-    this.statusCode = statusCode;
-  }
-}
+type AppEnv = {
+  Variables: {
+    /** Set on sensor routes, after the token was checked. */
+    sensorToken: string;
+    /** For the log. */
+    deviceId: string;
+  };
+};
 
 /** A full day of history is about 2.5 kB. */
 const BODY_LIMIT = 16 * 1024;
 const MAX_HOURS = 9600;
-/** Where a proxy on the same machine, in Docker or inside a hosting platform connects from. */
-const PRIVATE_ADDRESSES = ['loopback', 'linklocal', 'uniquelocal', '100.64.0.0/10'];
 
 const digest = (s: string) => createHash('sha256').update(s).digest();
-const bearer = (r: FastifyRequest) => /^Bearer (.+)$/.exec(r.headers.authorization ?? '')?.[1] ?? '';
+const bearer = (c: Context) => /^Bearer (.+)$/.exec(c.req.header('authorization') ?? '')?.[1] ?? '';
+/** Our own address. Cloudflare only passes on requests for addresses that belong to this Worker. */
+const origin = (c: Context) => new URL(c.req.url).origin;
+const ingestUrl = (c: Context) => `${origin(c)}/api/stem`;
 const seconds = (ms: number) => ms / 1000;
+const refuse = (status: 401 | 403 | 404 | 413 | 429, message: string) =>
+  new HTTPException(status, { message });
 
-export async function createApp(o: AppOptions): Promise<FastifyInstance> {
-  const { store } = o;
+export function createApp(o: AppOptions): Hono<AppEnv> {
+  const { store, log } = o;
   const now = o.now ?? Date.now;
   const appKeyDigest = digest(o.appKey);
-  const ingestUrl = `${o.publicUrl}/api/stem`;
-
-  const app = Fastify({
-    logger: o.log ?? false,
-    logController: new LogController({ disableRequestLogging: true }),
-    bodyLimit: BODY_LIMIT,
-    requestTimeout: 30_000,
-    trustProxy: o.behindProxy ? PRIVATE_ADDRESSES : false,
-    routerOptions: { maxParamLength: 200 },
-    ...(o.https ? { https: { ...o.https, minVersion: 'TLSv1.2' } } : {}),
-  }) as unknown as FastifyInstance;
-  const warn = (message: string) => app.log.warn(message);
+  const mayGoOn = requestLimit(o.rateLimitPerMin, now);
+  const app = new Hono<AppEnv>();
 
   // ---------------------------------------------------------------- for every request
 
-  app.decorateRequest('sensorToken', '');
-  app.decorateRequest('deviceId', null);
-
-  // Before the access check, so that guessing keys is limited too.
-  await app.register(rateLimit, { global: false });
-  const limit = app.rateLimit({ max: o.rateLimitPerMin, timeWindow: 60_000 });
-  app.addHook('onRequest', async function (request, reply) {
-    if (request.routeOptions.url !== '/healthz') await limit.call(this, request, reply);
+  app.use(async (c, next) => {
+    const started = Date.now();
+    await next();
+    if (c.req.path === '/healthz' && c.res.ok) return;
+    const deviceId = c.get('deviceId');
+    log('info', 'request', {
+      method: c.req.method,
+      // The route pattern and not the address, because an address can contain a token.
+      route: routePath(c, -1),
+      status: c.res.status,
+      ms: Date.now() - started,
+      ...(deviceId ? { device_id: deviceId } : {}),
+    });
   });
 
-  app.addHook('onRequest', async (request) => {
-    if (request.is404) return;
-    const access = request.routeOptions.config.access ?? 'app';
-    if (access === 'app' && !timingSafeEqual(digest(bearer(request)), appKeyDigest)) {
-      throw new HttpError(401, 'wrong app key');
-    }
-    if (access === 'sensor') {
-      const header = request.headers['x-device-token'];
-      const token = typeof header === 'string' && header ? header : bearer(request);
-      if (!token || !store.deviceToken(token, now())) throw new HttpError(401, 'unknown device token');
-      request.sensorToken = token;
-    }
-  });
-
-  // The route pattern and not the address, because an address can contain a token.
-  app.addHook('onResponse', async (request, reply) => {
-    const route = request.is404 ? 'unknown' : request.routeOptions.url;
-    const line = {
-      method: request.method,
-      route,
-      status: reply.statusCode,
-      ms: Math.round(reply.elapsedTime),
-      ...(request.deviceId ? { device_id: request.deviceId } : {}),
-    };
-    if (route === '/healthz') request.log.debug(line, 'request');
-    else request.log.info(line, 'request');
-  });
-
-  app.setNotFoundHandler(async (_request, reply) => reply.code(404).send({ error: 'not found' }));
-
-  app.setErrorHandler<FastifyError | HttpError | InvalidInput>(async (error, request, reply) => {
-    const status = error instanceof InvalidInput ? 400 : (error.statusCode ?? 500);
-    if (status >= 500) {
-      request.log.error(error);
-      return reply.code(500).send({ error: 'internal error' });
-    }
-    request.log.info({ status, reason: error.message }, 'refused');
-    return reply.code(status).send({ error: error.message });
-  });
-
-  app.get('/healthz', { config: { access: 'public' } }, async (request, reply) => {
+  app.get('/healthz', (c) => {
     try {
       store.ping();
-      return { ok: true };
+      return c.json({ ok: true });
     } catch (e) {
-      request.log.error(e);
-      return reply.code(503).send({ ok: false });
+      log('error', 'health check failed', { error: errorText(e) });
+      return c.json({ ok: false }, 503);
     }
+  });
+
+  // Before the access check, so that guessing keys is limited too.
+  app.use(async (c, next) => {
+    if (!mayGoOn(c.req.header('cf-connecting-ip') ?? ''))
+      throw refuse(429, 'too many requests, try again in a minute');
+    await next();
+  });
+
+  // Everything below here needs a key: sensors have their own part of the address, the rest is for the app.
+  app.use(async (c, next) => {
+    if (c.req.path === '/api/stem' || c.req.path.startsWith('/api/stem/')) {
+      const token = c.req.header('x-device-token') || bearer(c);
+      if (!token || !store.deviceToken(token, now())) throw refuse(401, 'unknown device token');
+      c.set('sensorToken', token);
+    } else if (!timingSafeEqual(digest(bearer(c)), appKeyDigest)) {
+      throw refuse(401, 'wrong app key');
+    }
+    await next();
+  });
+
+  const tooLarge = () => {
+    throw refuse(413, 'message too large');
+  };
+  const smallBody = bodyLimit({ maxSize: BODY_LIMIT, onError: tooLarge });
+  const firmwareBody = bodyLimit({ maxSize: MAX_IMAGE_BYTES, onError: tooLarge });
+  app.use((c, next) => (c.req.path.startsWith('/api/v1/firmware/') ? firmwareBody : smallBody)(c, next));
+
+  app.notFound((c) => c.json({ error: 'not found' }, 404));
+
+  app.onError((error, c) => {
+    if (error instanceof InvalidInput || error instanceof HTTPException) {
+      const status = error instanceof InvalidInput ? 400 : error.status;
+      log('info', 'refused', { status, reason: error.message });
+      return c.json({ error: error.message }, status);
+    }
+    log('error', 'request failed', { error: errorText(error) });
+    return c.json({ error: 'internal error' }, 500);
   });
 
   // ---------------------------------------------------------------- sensors
 
-  app.post('/api/stem', { config: { access: 'sensor' } }, async (request) => {
-    const report = parseReport(request.body);
-    request.deviceId = report.deviceId;
+  app.post('/api/stem', async (c) => {
+    const body = await json(c);
+    const report = parseReport(body);
+    c.set('deviceId', report.deviceId);
     const time = now();
-    const owner = store.deviceToken(request.sensorToken, time);
-    if (!owner) throw new HttpError(401, 'unknown device token');
+    const token = c.get('sensorToken');
+    const owner = store.deviceToken(token, time);
+    if (!owner) throw refuse(401, 'unknown device token');
     if (owner.deviceId && owner.deviceId !== report.deviceId) {
-      throw new HttpError(403, 'this token belongs to another sensor');
+      throw refuse(403, 'this token belongs to another sensor');
     }
-    const alerts = store.saveReport(report, request.body, request.sensorToken, time);
+    const alerts = store.saveReport(report, body, token, time);
     const sensor = store.sensor(report.deviceId);
     for (const kind of alerts) if (sensor) o.notify(alertMessage(kind, sensor, report));
 
-    // The report is stored, so trouble with an update file must not make the sensor send it again.
-    const update = await updateFor(o.dataDir, report, warn).catch((e) => {
-      request.log.error(e);
-      return null;
-    });
-    return update ? { ok: true, update } : { ok: true };
+    // Firmware before 1.7.0 doesn't send its board and can't update over the air.
+    const newest = report.board ? store.firmware(report.board) : undefined;
+    return c.json(newest && isNewer(newest.version, report.fw) ? { ok: true, update: newest } : { ok: true });
   });
 
-  app.get<{ Params: { board: string; version: string } }>(
-    '/api/stem/firmware/:board/:version',
-    { config: { access: 'sensor' } },
-    async (request, reply) => {
-      const newest = await newestFirmware(o.dataDir, request.params.board, warn);
-      if (newest?.offer.version !== request.params.version) throw new HttpError(404, 'no such firmware');
-      return reply.type('application/octet-stream').send(newest.image);
-    },
-  );
+  app.get('/api/stem/firmware/:board/:version', (c) => {
+    const image = store.firmwareImage(c.req.param('board'), c.req.param('version'));
+    if (!image) throw refuse(404, 'no such firmware');
+    // The sensor needs to know the length beforehand.
+    return c.body(image, 200, {
+      'content-type': 'application/octet-stream',
+      'content-length': String(image.byteLength),
+    });
+  });
 
   // ---------------------------------------------------------------- app: sensors
 
-  interface ById {
-    Params: { id: string };
-    Querystring: Record<string, unknown>;
-  }
-
-  const findSensor = (request: FastifyRequest<ById>): SensorRow => {
-    const sensor = store.sensor(request.params.id);
-    if (!sensor) throw new HttpError(404, 'unknown sensor');
-    request.deviceId = sensor.device_id;
+  const findSensor = (c: Context<AppEnv>): SensorRow => {
+    const sensor = store.sensor(c.req.param('id') ?? '');
+    if (!sensor) throw refuse(404, 'unknown sensor');
+    c.set('deviceId', sensor.device_id);
     return sensor;
   };
 
@@ -223,18 +193,20 @@ export async function createApp(o: AppOptions): Promise<FastifyInstance> {
     };
   };
 
-  app.get('/api/v1/sensors', async () => ({
-    sensors: store.sensors().map(sensorJson),
-    server_time: seconds(now()),
-    stale_after_min: o.staleAfterMin,
-  }));
+  app.get('/api/v1/sensors', (c) =>
+    c.json({
+      sensors: store.sensors().map(sensorJson),
+      server_time: seconds(now()),
+      stale_after_min: o.staleAfterMin,
+    }),
+  );
 
-  app.get<ById>('/api/v1/sensors/:id', async (request) => sensorJson(findSensor(request)));
+  app.get('/api/v1/sensors/:id', (c) => c.json(sensorJson(findSensor(c))));
 
-  app.get<ById>('/api/v1/sensors/:id/history', async (request) => {
-    const hours = queryNumber(request.query, 'hours', 168, MAX_HOURS);
-    const { readings, reports } = store.history(findSensor(request).device_id, now() - hours * 3_600_000);
-    return {
+  app.get('/api/v1/sensors/:id/history', (c) => {
+    const hours = queryNumber(c, 'hours', 168, MAX_HOURS);
+    const { readings, reports } = store.history(findSensor(c).device_id, now() - hours * 3_600_000);
+    return c.json({
       readings: readings.map((r) => ({
         t: seconds(r.measured_at_ms),
         moisture_pct: r.moisture_pct,
@@ -245,13 +217,13 @@ export async function createApp(o: AppOptions): Promise<FastifyInstance> {
         ...r,
         charging: charging === 1,
       })),
-    };
+    });
   });
 
-  app.get<ById>('/api/v1/sensors/:id/debug', async (request) => {
-    const limit = queryNumber(request.query, 'limit', 50, 500);
-    const s = findSensor(request);
-    return {
+  app.get('/api/v1/sensors/:id/debug', (c) => {
+    const limit = queryNumber(c, 'limit', 50, 500);
+    const s = findSensor(c);
+    return c.json({
       device_id: s.device_id,
       first_seen: seconds(s.first_seen_ms),
       last_seen: seconds(s.last_seen_ms),
@@ -259,67 +231,95 @@ export async function createApp(o: AppOptions): Promise<FastifyInstance> {
       reports: store
         .payloads(s.device_id, limit)
         .map((r) => ({ t: seconds(r.received_at_ms), payload: JSON.parse(r.payload) })),
-    };
+    });
   });
 
-  app.patch<ById>('/api/v1/sensors/:id', async (request) => {
-    const name = text(object(request.body, 'body'), 'display_name', 48);
-    store.rename(findSensor(request).device_id, name?.trim() || null);
-    return sensorJson(findSensor(request));
+  app.patch('/api/v1/sensors/:id', async (c) => {
+    const name = text(object(await json(c), 'body'), 'display_name', 48);
+    store.rename(findSensor(c).device_id, name?.trim() || null);
+    return c.json(sensorJson(findSensor(c)));
   });
 
-  app.delete<ById>('/api/v1/sensors/:id', async (request) => {
-    store.deleteSensor(request.params.id);
-    return { ok: true };
+  app.delete('/api/v1/sensors/:id', (c) => {
+    store.deleteSensor(c.req.param('id'));
+    return c.json({ ok: true });
   });
 
   // ---------------------------------------------------------------- app: setting up a sensor
 
-  app.post('/api/v1/device-tokens', async (request) => {
-    const label = text(object(request.body, 'body'), 'label', 48);
+  app.post('/api/v1/device-tokens', async (c) => {
+    const label = text(object(await json(c), 'body'), 'label', 48);
     const token = randomBytes(24).toString('base64url');
     store.addDeviceToken(token, label, now());
-    return { token, ingest_url: ingestUrl, cert_pem: o.certPem };
+    // cert_pem is for servers with their own certificate; Cloudflare has a public one.
+    return c.json({ token, ingest_url: ingestUrl(c), cert_pem: null });
   });
 
   /** The app asks this every few seconds during setup, to see the first report arrive. */
-  app.get<{ Params: { token: string } }>('/api/v1/device-tokens/:token', async (request) => {
-    const found = store.deviceToken(request.params.token, now());
-    if (!found) throw new HttpError(404, 'unknown token');
+  app.get('/api/v1/device-tokens/:token', (c) => {
+    const found = store.deviceToken(c.req.param('token'), now());
+    if (!found) throw refuse(404, 'unknown token');
     const sensor = found.deviceId ? store.sensor(found.deviceId) : undefined;
-    return { device_id: found.deviceId, sensor: sensor ? sensorJson(sensor) : null };
+    return c.json({ device_id: found.deviceId, sensor: sensor ? sensorJson(sensor) : null });
   });
 
   // ---------------------------------------------------------------- app: notifications and info
 
-  app.post('/api/v1/push', async (request) => {
-    const body = object(request.body, 'body');
+  app.post('/api/v1/push', async (c) => {
+    const body = object(await json(c), 'body');
     const token = text(body, 'apns_token', 200);
     if (!token || !/^[0-9a-f]{32,200}$/i.test(token)) throw new InvalidInput('apns_token is not valid');
     store.addPhone(token.toLowerCase(), flag(body, 'sandbox') ?? false, now());
-    return { ok: true, push_configured: o.pushConfigured };
+    return c.json({ ok: true, push_configured: o.pushConfigured });
   });
 
-  app.delete<{ Params: { token: string } }>('/api/v1/push/:token', async (request) => {
-    store.deletePhone(request.params.token.toLowerCase());
-    return { ok: true };
+  app.delete('/api/v1/push/:token', (c) => {
+    store.deletePhone(c.req.param('token').toLowerCase());
+    return c.json({ ok: true });
   });
 
-  app.get('/api/v1/info', async () => ({
-    version: packageJson.version,
-    public_url: o.publicUrl,
-    ingest_url: ingestUrl,
-    push_configured: o.pushConfigured,
-    stale_after_min: o.staleAfterMin,
-  }));
+  app.get('/api/v1/info', (c) =>
+    c.json({
+      version: packageJson.version,
+      public_url: origin(c),
+      ingest_url: ingestUrl(c),
+      push_configured: o.pushConfigured,
+      stale_after_min: o.staleAfterMin,
+    }),
+  );
+
+  // ---------------------------------------------------------------- your computer: firmware updates
+
+  /** The body is the .bin file. Replaces the version that was offered before. */
+  app.put('/api/v1/firmware/:board/:version', async (c) => {
+    const image = new Uint8Array(await c.req.arrayBuffer());
+    const firmware = checkFirmware({ ...c.req.param(), ...c.req.query() }, image);
+    store.putFirmware(firmware, image);
+    return c.json({ ok: true, firmware });
+  });
+
+  /** Stops offering an update. Sensors that already have it keep it. */
+  app.delete('/api/v1/firmware/:board', (c) => {
+    store.deleteFirmware(c.req.param('board'));
+    return c.json({ ok: true });
+  });
 
   return app;
 }
 
-function queryNumber(query: Record<string, unknown>, key: string, fallback: number, max: number): number {
-  const raw = query[key];
+async function json(c: Context): Promise<unknown> {
+  const raw = await c.req.text();
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new InvalidInput('the message is not valid JSON');
+  }
+}
+
+function queryNumber(c: Context, key: string, fallback: number, max: number): number {
+  const raw = c.req.query(key);
   if (raw === undefined) return fallback;
-  const n = typeof raw === 'string' && raw !== '' ? Number(raw) : Number.NaN;
+  const n = raw === '' ? Number.NaN : Number(raw);
   if (!isWhole(n, 1, max)) throw new InvalidInput(`${key} must be a whole number from 1 to ${max}`);
   return n;
 }

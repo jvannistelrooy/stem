@@ -1,6 +1,6 @@
-/** Everything about the SQLite database. Times are UTC milliseconds. */
+/** Everything about the data we keep. Times are UTC milliseconds. */
 import { createHash } from 'node:crypto';
-import { DatabaseSync } from 'node:sqlite';
+import type { Firmware } from './firmware.ts';
 import { type AlertKind, alertsFor, measurements, type Report } from './report.ts';
 
 /** Each entry upgrades the database by one version. Never change an entry that has been released; add one. */
@@ -50,6 +50,18 @@ const MIGRATIONS = [
     sandbox INTEGER NOT NULL,
     registered_at_ms INTEGER NOT NULL
   ) STRICT, WITHOUT ROWID;
+  CREATE TABLE firmware (
+    board TEXT PRIMARY KEY,
+    version TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    sig TEXT NOT NULL,
+    image BLOB NOT NULL
+  ) STRICT;
+  CREATE TABLE upkeep (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    last_sweep_ms INTEGER NOT NULL,
+    up_since_ms INTEGER NOT NULL
+  ) STRICT;
   `,
 ];
 
@@ -89,64 +101,63 @@ export interface Phone {
   sandbox: boolean;
 }
 
-/** Tokens are long and random, so a plain hash is enough to make a stolen database or backup useless for signing in. */
+/** The part of a Durable Object's storage that we use. */
+export type SqlDatabase = {
+  sql: Pick<DurableObjectStorage['sql'], 'exec'>;
+  transactionSync: DurableObjectStorage['transactionSync'];
+};
+type Value = string | number | null | Uint8Array;
+
+/** Tokens are long and random, so a plain hash is enough to make a stolen database useless for signing in. */
 const hash = (token: string) => createHash('sha256').update(token).digest('hex');
 
 export class Store {
-  readonly #db: DatabaseSync;
+  readonly #db: SqlDatabase;
 
-  constructor(path: string) {
-    this.#db = new DatabaseSync(path);
-    this.#db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000');
+  constructor(db: SqlDatabase) {
+    this.#db = db;
     this.#migrate();
   }
 
+  #all<Row>(sql: string, ...values: Value[]): Row[] {
+    return this.#db.sql.exec(sql, ...values).toArray() as Row[];
+  }
+
   #migrate(): void {
-    const version = (this.#db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
+    // A table, because Durable Objects don't have SQLite's own version number (PRAGMA user_version).
+    this.#all('CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL) STRICT');
+    const version = this.#all<{ version: number }>('SELECT version FROM schema_version')[0]?.version ?? 0;
     if (version > MIGRATIONS.length) {
       throw new Error('This database was made by a newer version of the server. Install that version again.');
     }
     MIGRATIONS.slice(version).forEach((sql, i) => {
-      this.#transaction(() => this.#db.exec(`${sql}; PRAGMA user_version = ${version + i + 1}`));
+      this.#db.transactionSync(() => {
+        this.#all(sql);
+        this.#all('DELETE FROM schema_version');
+        this.#all('INSERT INTO schema_version VALUES (?)', version + i + 1);
+      });
     });
-  }
-
-  #transaction<T>(work: () => T): T {
-    this.#db.exec('BEGIN IMMEDIATE');
-    try {
-      const result = work();
-      this.#db.exec('COMMIT');
-      return result;
-    } catch (e) {
-      this.#db.exec('ROLLBACK');
-      throw e;
-    }
-  }
-
-  close(): void {
-    if (this.#db.isOpen) this.#db.close();
   }
 
   /** Throws when the database can't be used. */
   ping(): void {
-    this.#db.prepare('SELECT 1 FROM sensors LIMIT 1').get();
+    this.#all('SELECT 1 FROM sensors LIMIT 1');
   }
 
   // ---------------------------------------------------------------- device tokens
 
   addDeviceToken(token: string, label: string | null, now: number): void {
-    this.#db
-      .prepare('INSERT INTO device_tokens (token_hash, label, created_at_ms) VALUES (?, ?, ?)')
-      .run(hash(token), label, now);
+    const sql = 'INSERT INTO device_tokens (token_hash, label, created_at_ms) VALUES (?, ?, ?)';
+    this.#all(sql, hash(token), label, now);
   }
 
   /** Undefined: unknown or expired. deviceId is null until the first report with this token. */
   deviceToken(token: string, now: number): { deviceId: string | null } | undefined {
-    const row = this.#db
-      .prepare(
-        'SELECT device_id FROM device_tokens WHERE token_hash = ? AND (device_id IS NOT NULL OR created_at_ms > ?)',
-      )
-      .get(hash(token), now - UNUSED_TOKEN_MS) as { device_id: string | null } | undefined;
+    const [row] = this.#all<{ device_id: string | null }>(
+      'SELECT device_id FROM device_tokens WHERE token_hash = ? AND (device_id IS NOT NULL OR created_at_ms > ?)',
+      hash(token),
+      now - UNUSED_TOKEN_MS,
+    );
     return row && { deviceId: row.device_id };
   }
 
@@ -156,7 +167,7 @@ export class Store {
   saveReport(report: Report, payload: unknown, token: string, now: number): AlertKind[] {
     const id = report.deviceId;
     const json = JSON.stringify(payload);
-    return this.#transaction(() => {
+    return this.#db.transactionSync(() => {
       const before = this.sensor(id);
       // The sensor counts its reports, so an identical message is the same one delivered twice.
       if (before && report.seq !== null && before.last_payload === json) {
@@ -167,40 +178,35 @@ export class Store {
         before ? { needsWater: before.needs_water === 1, lowBattery: before.low_battery === 1 } : null,
         report,
       );
-      this.#db
-        .prepare(
-          `INSERT INTO sensors
-             (device_id, device_name, first_seen_ms, last_seen_ms, last_payload, needs_water, low_battery)
-           VALUES ($id, $name, $now, $now, $json, $needsWater, $lowBattery)
-           ON CONFLICT (device_id) DO UPDATE SET
-             device_name = $name, last_seen_ms = $now, last_payload = $json,
-             needs_water = $needsWater, low_battery = $lowBattery, offline_notified = 0`,
-        )
-        .run({
-          $id: id,
-          $name: report.name,
-          $now: now,
-          $json: json,
-          $needsWater: Number(state.needsWater),
-          $lowBattery: Number(state.lowBattery),
-        });
+      this.#all(
+        `INSERT INTO sensors
+           (device_id, device_name, first_seen_ms, last_seen_ms, last_payload, needs_water, low_battery)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (device_id) DO UPDATE SET
+           device_name = excluded.device_name, last_seen_ms = excluded.last_seen_ms,
+           last_payload = excluded.last_payload, needs_water = excluded.needs_water,
+           low_battery = excluded.low_battery, offline_notified = 0`,
+        id,
+        report.name,
+        now,
+        now,
+        json,
+        Number(state.needsWater),
+        Number(state.lowBattery),
+      );
       this.#bindToken(token, id);
-      this.#db
-        .prepare(
-          `INSERT INTO reports
-             (device_id, received_at_ms, trigger, battery_v, battery_pct, rssi, charging, payload)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          id,
-          now,
-          report.trigger,
-          report.batteryV,
-          report.batteryPct,
-          report.rssi,
-          Number(report.charging),
-          json,
-        );
+      this.#all(
+        `INSERT INTO reports (device_id, received_at_ms, trigger, battery_v, battery_pct, rssi, charging, payload)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        id,
+        now,
+        report.trigger,
+        report.batteryV,
+        report.batteryPct,
+        report.rssi,
+        Number(report.charging),
+        json,
+      );
       this.#saveReadings(report, now);
       return alerts;
     });
@@ -208,13 +214,14 @@ export class Store {
 
   /** The first report ties a token to its sensor and ends the token the sensor had before. */
   #bindToken(token: string, deviceId: string): void {
-    const bound = this.#db
-      .prepare('UPDATE device_tokens SET device_id = ? WHERE token_hash = ? AND device_id IS NULL')
-      .run(deviceId, hash(token));
-    if (bound.changes > 0) {
-      this.#db
-        .prepare('DELETE FROM device_tokens WHERE device_id = ? AND token_hash <> ?')
-        .run(deviceId, hash(token));
+    const bound = this.#all(
+      'UPDATE device_tokens SET device_id = ? WHERE token_hash = ? AND device_id IS NULL RETURNING 1',
+      deviceId,
+      hash(token),
+    );
+    if (bound.length > 0) {
+      const sql = 'DELETE FROM device_tokens WHERE device_id = ? AND token_hash <> ?';
+      this.#all(sql, deviceId, hash(token));
     }
   }
 
@@ -223,119 +230,144 @@ export class Store {
    * of a measurement on that clock never changes, so that is what identifies a reading.
    */
   #saveReadings(report: Report, now: number): void {
-    const known = this.#db.prepare(
-      `SELECT 1 FROM readings
-       WHERE device_id = $id AND received_at_ms < $now
-         AND CASE WHEN device_uptime_s IS NOT NULL AND $uptime IS NOT NULL
-           THEN measured_at_ms BETWEEN $at - ${REPEAT_WINDOW_MS} AND $at + ${REPEAT_WINDOW_MS}
-             AND device_uptime_s BETWEEN $uptime - 2 AND $uptime + 2
-           ELSE measured_at_ms BETWEEN $at - ${REPEAT_WINDOW_WITHOUT_CLOCK_MS} AND $at + ${REPEAT_WINDOW_WITHOUT_CLOCK_MS}
-         END
-         AND measured_at_ms BETWEEN $at - ${REPEAT_WINDOW_MS} AND $at + ${REPEAT_WINDOW_MS}
-       LIMIT 1`,
+    const readings = measurements(report).map((m) => ({
+      at: now - m.ageS * 1000,
+      uptimeS: report.uptimeS === null ? null : report.uptimeS - m.ageS,
+      ...m,
+    }));
+    const oldest = Math.min(...readings.map((r) => r.at));
+    if (readings.length === 0) return;
+    const known = this.#all<{ at: number; uptimeS: number | null }>(
+      'SELECT measured_at_ms AS at, device_uptime_s AS uptimeS FROM readings WHERE device_id = ? AND measured_at_ms >= ?',
+      report.deviceId,
+      oldest - REPEAT_WINDOW_MS,
     );
-    const insert = this.#db.prepare('INSERT INTO readings VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING');
-    for (const m of measurements(report)) {
-      const at = now - m.ageS * 1000;
-      const uptime = report.uptimeS === null ? null : report.uptimeS - m.ageS;
-      if (known.get({ $id: report.deviceId, $now: now, $at: at, $uptime: uptime })) continue;
-      insert.run(report.deviceId, at, uptime, now, m.moisturePct, m.rawMv);
+    for (const r of readings) {
+      const repeated = known.some((k) =>
+        k.uptimeS !== null && r.uptimeS !== null
+          ? Math.abs(k.at - r.at) <= REPEAT_WINDOW_MS && Math.abs(k.uptimeS - r.uptimeS) <= 2
+          : Math.abs(k.at - r.at) <= REPEAT_WINDOW_WITHOUT_CLOCK_MS,
+      );
+      if (repeated) continue;
+      this.#all(
+        'INSERT INTO readings VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING',
+        report.deviceId,
+        r.at,
+        r.uptimeS,
+        now,
+        r.moisturePct,
+        r.rawMv,
+      );
     }
   }
 
   // ---------------------------------------------------------------- sensors
 
   sensors(): SensorRow[] {
-    return this.#db
-      .prepare('SELECT * FROM sensors ORDER BY COALESCE(display_name, device_name, device_id)')
-      .all() as unknown as SensorRow[];
+    return this.#all('SELECT * FROM sensors ORDER BY COALESCE(display_name, device_name, device_id)');
   }
 
   sensor(deviceId: string): SensorRow | undefined {
-    return this.#db.prepare('SELECT * FROM sensors WHERE device_id = ?').get(deviceId) as
-      | SensorRow
-      | undefined;
+    return this.#all<SensorRow>('SELECT * FROM sensors WHERE device_id = ?', deviceId)[0];
   }
 
-  rename(deviceId: string, displayName: string | null): boolean {
-    const sql = 'UPDATE sensors SET display_name = ? WHERE device_id = ?';
-    return this.#db.prepare(sql).run(displayName, deviceId).changes > 0;
+  rename(deviceId: string, displayName: string | null): void {
+    this.#all('UPDATE sensors SET display_name = ? WHERE device_id = ?', displayName, deviceId);
   }
 
   /** Also deletes its readings, reports and token (foreign keys). */
   deleteSensor(deviceId: string): void {
-    this.#db.prepare('DELETE FROM sensors WHERE device_id = ?').run(deviceId);
+    this.#all('DELETE FROM sensors WHERE device_id = ?', deviceId);
   }
 
   /** Oldest first. When there is too much, the newest rows win. */
   history(deviceId: string, since: number): { readings: ReadingRow[]; reports: ReportRow[] } {
-    const readings = this.#db
-      .prepare(
-        `SELECT measured_at_ms, moisture_pct, raw_mv FROM readings
-         WHERE device_id = ? AND measured_at_ms >= ? ORDER BY measured_at_ms DESC LIMIT ${MAX_ROWS}`,
-      )
-      .all(deviceId, since) as unknown as ReadingRow[];
-    const reports = this.#db
-      .prepare(
-        `SELECT received_at_ms, trigger, battery_v, battery_pct, rssi, charging FROM reports
-         WHERE device_id = ? AND received_at_ms >= ? ORDER BY received_at_ms DESC LIMIT ${MAX_ROWS}`,
-      )
-      .all(deviceId, since) as unknown as ReportRow[];
+    const readings = this.#all<ReadingRow>(
+      `SELECT measured_at_ms, moisture_pct, raw_mv FROM readings
+       WHERE device_id = ? AND measured_at_ms >= ? ORDER BY measured_at_ms DESC LIMIT ${MAX_ROWS}`,
+      deviceId,
+      since,
+    );
+    const reports = this.#all<ReportRow>(
+      `SELECT received_at_ms, trigger, battery_v, battery_pct, rssi, charging FROM reports
+       WHERE device_id = ? AND received_at_ms >= ? ORDER BY received_at_ms DESC LIMIT ${MAX_ROWS}`,
+      deviceId,
+      since,
+    );
     return { readings: readings.reverse(), reports: reports.reverse() };
   }
 
   /** Newest first, as sent by the sensor. */
   payloads(deviceId: string, limit: number): { received_at_ms: number; payload: string }[] {
-    return this.#db
-      .prepare(
-        'SELECT received_at_ms, payload FROM reports WHERE device_id = ? ORDER BY received_at_ms DESC, id DESC LIMIT ?',
-      )
-      .all(deviceId, limit) as { received_at_ms: number; payload: string }[];
+    return this.#all(
+      'SELECT received_at_ms, payload FROM reports WHERE device_id = ? ORDER BY received_at_ms DESC, id DESC LIMIT ?',
+      deviceId,
+      limit,
+    );
   }
 
   // ---------------------------------------------------------------- phones
 
   addPhone(apnsToken: string, sandbox: boolean, now: number): void {
-    this.#db
-      .prepare('INSERT OR REPLACE INTO phones (apns_token, sandbox, registered_at_ms) VALUES (?, ?, ?)')
-      .run(apnsToken, Number(sandbox), now);
+    const sql = 'INSERT OR REPLACE INTO phones (apns_token, sandbox, registered_at_ms) VALUES (?, ?, ?)';
+    this.#all(sql, apnsToken, Number(sandbox), now);
   }
 
   deletePhone(apnsToken: string): void {
-    this.#db.prepare('DELETE FROM phones WHERE apns_token = ?').run(apnsToken);
+    this.#all('DELETE FROM phones WHERE apns_token = ?', apnsToken);
   }
 
   phones(): Phone[] {
-    const rows = this.#db.prepare('SELECT apns_token, sandbox FROM phones').all() as {
-      apns_token: string;
-      sandbox: number;
-    }[];
-    return rows.map((r) => ({ apnsToken: r.apns_token, sandbox: r.sandbox === 1 }));
+    return this.#all<{ apns_token: string; sandbox: number }>('SELECT apns_token, sandbox FROM phones').map(
+      (r) => ({ apnsToken: r.apns_token, sandbox: r.sandbox === 1 }),
+    );
+  }
+
+  // ---------------------------------------------------------------- firmware, one version per board
+
+  putFirmware(f: Firmware, image: Uint8Array): void {
+    const sql = 'INSERT OR REPLACE INTO firmware (board, version, sha256, sig, image) VALUES (?, ?, ?, ?, ?)';
+    this.#all(sql, f.board, f.version, f.sha256, f.sig, image);
+  }
+
+  firmware(board: string): Firmware | undefined {
+    const sql = 'SELECT version, board, length(image) AS size, sha256, sig FROM firmware WHERE board = ?';
+    return this.#all<Firmware>(sql, board)[0];
+  }
+
+  firmwareImage(board: string, version: string): ArrayBuffer | undefined {
+    const sql = 'SELECT image FROM firmware WHERE board = ? AND version = ?';
+    return this.#all<{ image: ArrayBuffer }>(sql, board, version)[0]?.image;
+  }
+
+  deleteFirmware(board: string): void {
+    this.#all('DELETE FROM firmware WHERE board = ?', board);
   }
 
   // ---------------------------------------------------------------- upkeep
 
+  /** Notes that the server is running, and returns since when it has been without a gap longer than maxGapMs. */
+  upSince(now: number, maxGapMs: number): number {
+    const [row] = this.#all<{ last_sweep_ms: number; up_since_ms: number }>('SELECT * FROM upkeep');
+    const upSince = row && now - row.last_sweep_ms <= maxGapMs ? row.up_since_ms : now;
+    this.#all('INSERT OR REPLACE INTO upkeep VALUES (1, ?, ?)', now, upSince);
+    return upSince;
+  }
+
   /** Sensors not heard since the given time, each returned once until it reports again. */
   takeNewlySilent(since: number): SensorRow[] {
-    return this.#db
-      .prepare(
-        'UPDATE sensors SET offline_notified = 1 WHERE offline_notified = 0 AND last_seen_ms <= ? RETURNING *',
-      )
-      .all(since) as unknown as SensorRow[];
+    return this.#all(
+      'UPDATE sensors SET offline_notified = 1 WHERE offline_notified = 0 AND last_seen_ms <= ? RETURNING *',
+      since,
+    );
   }
 
   deleteOlderThan(cutoff: number, now: number): void {
-    this.#transaction(() => {
-      this.#db.prepare('DELETE FROM readings WHERE measured_at_ms < ?').run(cutoff);
-      this.#db.prepare('DELETE FROM reports WHERE received_at_ms < ?').run(cutoff);
-      this.#db
-        .prepare('DELETE FROM device_tokens WHERE device_id IS NULL AND created_at_ms <= ?')
-        .run(now - UNUSED_TOKEN_MS);
+    this.#db.transactionSync(() => {
+      this.#all('DELETE FROM readings WHERE measured_at_ms < ?', cutoff);
+      this.#all('DELETE FROM reports WHERE received_at_ms < ?', cutoff);
+      const unused = 'DELETE FROM device_tokens WHERE device_id IS NULL AND created_at_ms <= ?';
+      this.#all(unused, now - UNUSED_TOKEN_MS);
     });
-  }
-
-  /** Writes a complete, consistent copy while the server keeps running. */
-  backupTo(path: string): void {
-    this.#db.prepare('VACUUM INTO ?').run(path);
   }
 }

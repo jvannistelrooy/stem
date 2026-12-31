@@ -1,6 +1,5 @@
-/** Notifications to iPhones through Apple's push service (APNs, HTTP/2 with a signed token). */
+/** Notifications to iPhones through Apple's push service (APNs). */
 import { createPrivateKey, type KeyObject, sign } from 'node:crypto';
-import { type ClientHttp2Session, connect } from 'node:http2';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { ApnsConfig } from './config.ts';
 import type { Phone, Store } from './store.ts';
@@ -13,31 +12,32 @@ export interface Notification {
 }
 
 interface Options {
-  origin: (phone: Phone) => string;
-  /** Waiting times before each new try. */
-  retryDelaysMs: number[];
   warn: (message: string) => void;
+  /** Cloudflare's fetch speaks HTTP/2 with Apple, which accepts nothing else. */
+  fetch?: (url: string, init: RequestInit) => Promise<Response>;
+  /** Waiting times before each new try. */
+  retryDelaysMs?: number[];
 }
 
-const TIMEOUT_MS = 10_000;
 /** Apple wants a new token at least every 60 minutes and at most every 20. */
 const TOKEN_LIFE_MS = 40 * 60_000;
-
-const appleOrigin = (phone: Phone) =>
-  phone.sandbox ? 'https://api.sandbox.push.apple.com' : 'https://api.push.apple.com';
 
 export class ApnsPusher {
   readonly #config: ApnsConfig;
   readonly #key: KeyObject;
-  readonly #store: Store;
-  readonly #options: Options;
+  readonly #store: Pick<Store, 'phones' | 'deletePhone'>;
+  readonly #options: Required<Options>;
   #token = { value: '', madeAt: 0 };
 
-  constructor(config: ApnsConfig, store: Store, options: Partial<Options> & Pick<Options, 'warn'>) {
+  constructor(config: ApnsConfig, store: Pick<Store, 'phones' | 'deletePhone'>, options: Options) {
     this.#config = config;
     this.#key = createPrivateKey(config.keyPem);
     this.#store = store;
-    this.#options = { origin: appleOrigin, retryDelaysMs: [2_000, 15_000, 60_000], ...options };
+    this.#options = {
+      fetch: (url, init) => fetch(url, init),
+      retryDelaysMs: [2_000, 15_000, 60_000],
+      ...options,
+    };
   }
 
   /** Never throws: a failed notification must not disturb the server. */
@@ -48,8 +48,7 @@ export class ApnsPusher {
   async #sendTo(phone: Phone, n: Notification): Promise<void> {
     let problem = '';
     for (const delay of [0, ...this.#options.retryDelaysMs]) {
-      // unref: waiting for another try doesn't keep a stopping server alive.
-      if (delay > 0) await sleep(delay, undefined, { ref: false });
+      if (delay > 0) await sleep(delay);
       try {
         const { status, reason } = await this.#post(phone, n);
         if (status === 200) return;
@@ -67,45 +66,25 @@ export class ApnsPusher {
   }
 
   async #post(phone: Phone, n: Notification): Promise<{ status: number; reason: string }> {
-    let session: ClientHttp2Session | undefined;
-    try {
-      return await new Promise((resolve, reject) => {
-        session = connect(this.#options.origin(phone));
-        session.on('error', reject);
-        session.setTimeout(TIMEOUT_MS, () => reject(new Error('timeout')));
-        const request = session.request({
-          ':method': 'POST',
-          ':path': `/3/device/${phone.apnsToken}`,
-          authorization: `bearer ${this.#authToken()}`,
-          'apns-topic': this.#config.topic,
-          'apns-push-type': 'alert',
-          'apns-priority': '10',
-          // If a try did arrive after all, the next one replaces it instead of showing twice.
-          'apns-collapse-id': `${n.deviceId}-${n.kind}`,
-        });
-        let status = 0;
-        let text = '';
-        request.setEncoding('utf8');
-        request.on('response', (h) => {
-          status = Number(h[':status']);
-        });
-        request.on('data', (d: string) => {
-          text += d;
-        });
-        request.on('error', reject);
-        request.on('close', () => reject(new Error('connection closed')));
-        request.on('end', () => resolve({ status, reason: reasonIn(text) }));
-        request.end(
-          JSON.stringify({
-            aps: { alert: { title: n.title, body: n.body }, sound: 'default', 'thread-id': n.deviceId },
-            device_id: n.deviceId,
-            kind: n.kind,
-          }),
-        );
-      });
-    } finally {
-      session?.destroy();
-    }
+    const host = phone.sandbox ? 'api.sandbox.push.apple.com' : 'api.push.apple.com';
+    const response = await this.#options.fetch(`https://${host}/3/device/${phone.apnsToken}`, {
+      method: 'POST',
+      headers: {
+        authorization: `bearer ${this.#authToken()}`,
+        'apns-topic': this.#config.topic,
+        'apns-push-type': 'alert',
+        'apns-priority': '10',
+        // If a try did arrive after all, the next one replaces it instead of showing twice.
+        'apns-collapse-id': `${n.deviceId}-${n.kind}`,
+      },
+      body: JSON.stringify({
+        aps: { alert: { title: n.title, body: n.body }, sound: 'default', 'thread-id': n.deviceId },
+        device_id: n.deviceId,
+        kind: n.kind,
+      }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    return { status: response.status, reason: reasonIn(await response.text()) };
   }
 
   #authToken(): string {

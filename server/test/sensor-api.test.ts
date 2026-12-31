@@ -1,7 +1,5 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { test } from 'node:test';
 import { appAuth, DEVICE, fixture, MINUTE, NOW, setup } from './helpers.ts';
 
@@ -37,7 +35,6 @@ for (const version of ['1.0.0', '1.9.1'] as const) {
     const s = await setup(t);
     const r = await s.report(await s.newToken(), fixture(version));
     assert.deepEqual([r.status, r.body], [200, { ok: true }]);
-    assert.equal(r.headers['content-length'], '11'); // the firmware needs the length to read the reply
     const { body } = await s.get(HISTORY);
     assert.deepEqual(body.readings, [
       { t: NOW / 1000 - 2700, moisture_pct: 33, raw_mv: 1752 },
@@ -176,41 +173,46 @@ test('sends one notification each time a plant starts to need water', async (t) 
 
 // ---------------------------------------------------------------- firmware updates
 
-function putFirmware(dataDir: string, board: string, version: string, image: string, meta: object = {}) {
-  mkdirSync(join(dataDir, 'firmware'), { recursive: true });
-  const offer = {
-    version,
-    board,
-    size: image.length,
-    sha256: createHash('sha256').update(image).digest('hex'),
-    sig: 'cd'.repeat(64),
-  };
-  writeFileSync(join(dataDir, 'firmware', `${board}-${version}.bin`), image);
-  writeFileSync(join(dataDir, 'firmware', `${board}-${version}.json`), JSON.stringify({ ...offer, ...meta }));
-  return offer;
+function firmware(board: string, version: string, image: string) {
+  const sha256 = createHash('sha256').update(image).digest('hex');
+  return { version, board, size: image.length, sha256, sig: 'cd'.repeat(64) };
 }
 
-test('offers the newest signed firmware for the board and serves it', async (t) => {
+type Setup = Awaited<ReturnType<typeof setup>>;
+
+async function put(s: Setup, f: ReturnType<typeof firmware>, image: string | Uint8Array): Promise<number> {
+  const url = `/api/v1/firmware/${f.board}/${f.version}?sha256=${f.sha256}&sig=${f.sig}`;
+  const payload = typeof image === 'string' ? Buffer.from(image) : image;
+  return (await s.app.inject({ method: 'PUT', url, headers: appAuth, payload })).statusCode;
+}
+
+test('offers signed firmware to the right board and serves it until it is withdrawn', async (t) => {
   const s = await setup(t);
   const token = await s.newToken();
-  putFirmware(s.dataDir, 'xiao_c6', '1.9.2', 'older');
-  const newest = putFirmware(s.dataDir, 'xiao_c6', '1.10.0', 'newer image');
-  putFirmware(s.dataDir, 'custom_c3', '2.0.0', 'other board');
-  writeFileSync(join(s.dataDir, 'firmware', 'junk.json'), '{');
+  const newest = firmware('xiao_c6', '1.10.0', 'newer image');
+  assert.equal(await put(s, firmware('xiao_c6', '1.9.2', 'older'), 'older'), 200);
+  assert.equal(await put(s, newest, 'newer image'), 200);
+  assert.equal(await put(s, firmware('custom_c3', '2.0.0', 'other board'), 'other board'), 200);
 
-  assert.deepEqual((await s.report(token, fixture('1.9.1'))).body, { ok: true, update: newest });
+  assert.deepEqual((await s.report(token, { ...fixture('1.9.1'), seq: 1 })).body, {
+    ok: true,
+    update: newest,
+  });
   const headers = { 'x-device-token': token };
   const file = await s.app.inject({ url: '/api/stem/firmware/xiao_c6/1.10.0', headers });
   assert.deepEqual([file.statusCode, file.body, file.headers['content-length']], [200, 'newer image', '11']);
   for (const path of ['xiao_c6/1.9.2', 'custom_c3/9.9.9', '..%2f..%2fserver.db/1.10.0']) {
     assert.equal((await s.app.inject({ url: `/api/stem/firmware/${path}`, headers })).statusCode, 404, path);
   }
+
+  await s.app.inject({ method: 'DELETE', url: '/api/v1/firmware/xiao_c6', headers: appAuth });
+  assert.deepEqual((await s.report(token, { ...fixture('1.9.1'), seq: 2 })).body, { ok: true });
 });
 
 test('offers nothing to sensors that are up to date, another board or too old to update', async (t) => {
   const s = await setup(t);
   const token = await s.newToken();
-  putFirmware(s.dataDir, 'xiao_c6', '1.10.0', 'image');
+  await put(s, firmware('xiao_c6', '1.10.0', 'image'), 'image');
   const { board: _, ...withoutBoard } = fixture('1.9.1');
   const reports = [{ fw: '1.10.0' }, { fw: '1.11.0' }, { fw: 'bad' }, { board: 'other' }].map((x) => ({
     ...fixture('1.9.1'),
@@ -221,15 +223,19 @@ test('offers nothing to sensors that are up to date, another board or too old to
   }
 });
 
-test('does not offer a firmware file that is damaged', async (t) => {
+test('refuses firmware that is damaged, unsigned or too large', async (t) => {
   const s = await setup(t);
-  putFirmware(s.dataDir, 'xiao_c6', '2.0.0', 'image', { sha256: 'ab'.repeat(32) });
+  const good = firmware('xiao_c6', '2.0.0', 'image');
+  assert.equal(await put(s, good, 'imagf'), 400);
+  assert.equal(await put(s, { ...good, sig: '' }, 'image'), 400);
+  assert.equal(await put(s, { ...good, version: '2.0' }, 'image'), 400);
+  assert.equal(await put(s, good, new Uint8Array(2 * 1024 * 1024 + 1)), 413);
   assert.deepEqual((await s.report(await s.newToken(), fixture('1.9.1'))).body, { ok: true });
 });
 
 test('firmware needs the token of a known sensor', async (t) => {
   const s = await setup(t);
-  putFirmware(s.dataDir, 'xiao_c6', '2.0.0', 'image');
+  await put(s, firmware('xiao_c6', '2.0.0', 'image'), 'image');
   const url = '/api/stem/firmware/xiao_c6/2.0.0';
   assert.equal((await s.app.inject({ url })).statusCode, 401);
   assert.equal((await s.app.inject({ url, headers: appAuth })).statusCode, 401);

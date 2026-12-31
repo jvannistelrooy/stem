@@ -1,0 +1,15 @@
+// Settings such as STEM_APP_KEY are secrets and not in here: see README.md.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "stem-server",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-12-15",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "preview_urls": false,
+  "durable_objects": { "bindings": [{ "name": "STEM", "class_name": "StemServer" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["StemServer"] }],
+  "triggers": { "crons": ["*/10 * * * *"] },
+  // Our own log lines only. Cloudflare's own lines contain full addresses, which can hold a sensor token.
+  "observability": { "enabled": true, "logs": { "invocation_logs": false } }
+}

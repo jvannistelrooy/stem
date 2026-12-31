@@ -2,63 +2,37 @@
  * A pretend Stem sensor, to try the server without hardware. It behaves like firmware 1.9.1: it measures every
  * 15 minutes, sends what it measured since the last successful report, and has no idea of the date.
  *
- *   npm run simulate -- --server http://localhost:8080 --key <app key> [--cert data/tls_cert.pem] [--reports 5]
+ *   npm run simulate                          against `npm run dev` on this computer
+ *   npm run simulate -- https://<server>      against the deployed server (adds a plant; remove it in the app)
+ * Uses STEM_APP_KEY from .env.
  */
 import { randomBytes } from 'node:crypto';
-import { readFileSync } from 'node:fs';
-import { request as httpRequest } from 'node:http';
-import { request as httpsRequest } from 'node:https';
-import { parseArgs } from 'node:util';
 
 interface Reply {
   status: number;
   body: Record<string, unknown>;
 }
 
-function post(
-  url: string,
-  headers: Record<string, string>,
-  body: object,
-  caPem?: string | null,
-): Promise<Reply> {
-  return new Promise((resolve, reject) => {
-    const secure = url.startsWith('https:');
-    const options = {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', ...headers },
-      timeout: 6000,
-      ...(secure && caPem ? { ca: caPem } : {}),
-    };
-    const req = (secure ? httpsRequest : httpRequest)(url, options, (res) => {
-      let text = '';
-      res.setEncoding('utf8');
-      res.on('data', (d: string) => {
-        text += d;
-      });
-      res.on('end', () => {
-        try {
-          resolve({ status: res.statusCode ?? 0, body: JSON.parse(text) });
-        } catch (e) {
-          reject(e);
-        }
-      });
-    });
-    req.on('timeout', () => req.destroy(new Error('timeout')));
-    req.on('error', reject);
-    req.end(JSON.stringify(body));
+async function post(url: string, headers: Record<string, string>, body: object): Promise<Reply> {
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...headers },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(6000),
   });
+  return { status: response.status, body: (await response.json()) as Record<string, unknown> };
 }
 
 export class SimulatedSensor {
   readonly deviceId: string;
   moisturePct = 60;
   batteryV = 4.05;
-  readonly #to: { url: string; token: string; caPem?: string | null };
+  readonly #to: { url: string; token: string };
   #uptimeS = 60;
   #seq = 0;
   #measured: { atS: number; pct: number }[] = [];
 
-  constructor(to: { url: string; token: string; caPem?: string | null; deviceId?: string }) {
+  constructor(to: { url: string; token: string; deviceId?: string }) {
     this.#to = to;
     this.deviceId = to.deviceId ?? randomBytes(6).toString('hex');
     this.#measure();
@@ -81,7 +55,7 @@ export class SimulatedSensor {
   async report(): Promise<Reply> {
     const pct = Math.round(this.moisturePct);
     const rawMv = (p: number) => Math.round(1576 - (p / 100) * 696);
-    const { url, token, caPem } = this.#to;
+    const { url, token } = this.#to;
     const reply = await post(
       url,
       { authorization: `Bearer ${token}`, 'x-device-token': token, 'user-agent': 'stem/1.9.1' },
@@ -116,7 +90,6 @@ export class SimulatedSensor {
         last_error: 'ok',
         history: this.#measured.map((m) => [this.#uptimeS - m.atS, m.pct, rawMv(m.pct)]),
       },
-      caPem,
     );
     if (reply.status >= 200 && reply.status < 300) this.#measured = [];
     return reply;
@@ -124,25 +97,15 @@ export class SimulatedSensor {
 }
 
 async function main(): Promise<void> {
-  const { values } = parseArgs({
-    options: {
-      server: { type: 'string', default: 'http://localhost:8080' },
-      key: { type: 'string' },
-      cert: { type: 'string' },
-      reports: { type: 'string', default: '5' },
-    },
-  });
-  if (!values.key) throw new Error('--key <app key> is missing');
-  const caPem = values.cert ? readFileSync(values.cert, 'utf8') : null;
-  const headers = { authorization: `Bearer ${values.key}` };
-  const created = await post(`${values.server}/api/v1/device-tokens`, headers, { label: 'simulator' }, caPem);
+  const server = process.argv[2] ?? 'http://localhost:8787';
+  const headers = { authorization: `Bearer ${process.env.STEM_APP_KEY}` };
+  const created = await post(`${server}/api/v1/device-tokens`, headers, { label: 'simulator' });
   if (created.status !== 200)
     throw new Error(`the server answered ${created.status}: ${JSON.stringify(created.body)}`);
-  const token = String(created.body.token);
 
-  const sensor = new SimulatedSensor({ url: `${values.server}/api/stem`, token, caPem });
+  const sensor = new SimulatedSensor({ url: `${server}/api/stem`, token: String(created.body.token) });
   sensor.moisturePct = 36;
-  for (let i = 0; i < Number(values.reports); i++) {
+  for (let i = 0; i < 5; i++) {
     // Two hours of drying per report. Real time doesn't pass, so in the app these readings lie on top of each other.
     if (i > 0) sensor.advance(7200, 1);
     const { status, body } = await sensor.report();
